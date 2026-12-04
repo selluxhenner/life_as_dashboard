@@ -16,9 +16,17 @@ const MAX_WAIT_S = 25;
 /** The body as text, at most max bytes. */
 async function text(c, max) {
   if (Number(c.req.header('Content-Length') || 0) > max) throw new HttpError(413, 'Too large');
-  const t = await c.req.text();
-  if (Buffer.byteLength(t) > max) throw new HttpError(413, 'Too large');
-  return t;
+  // count the bytes as they arrive: decoding to text first would drop a UTF-8 byte order mark from the count
+  const chunks = [];
+  let size = 0;
+  if (c.req.raw.body) {
+    for await (const chunk of c.req.raw.body) {
+      size += chunk.byteLength;
+      if (size > max) throw new HttpError(413, 'Too large');
+      chunks.push(chunk);
+    }
+  }
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 export const link = new Hono();
