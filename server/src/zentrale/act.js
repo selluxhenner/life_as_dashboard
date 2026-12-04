@@ -2,23 +2,21 @@
 // the queue and the log; it never calls a computer and never runs anything (D2): there is no fetch and no
 // child_process here. Hermes gets a server-op task through createTask. Contract: docs/zentrale.md.
 import { db } from '../db.js';
-import { createTask, READ_VERBS, WRITE_VERBS } from '../routes/tasks.js';
+import { createTask, cancelTask, READ_VERBS, WRITE_VERBS } from '../routes/tasks.js';
 import { decideApproval } from '../routes/approvals.js';
-import { zentraleRegistry, appOf, ownDevice } from './registry.js';
+import { zentraleRegistry, appOf, ownDevice, labelOf } from './registry.js';
 import { listLinks } from './links.js';
 import { countUsage } from './usage.js';
 import { createCommand, getCommand, markSent, sweep } from './commands.js';
 import { writeAudit, looksSecret } from './audit.js';
+import { mayCall, mayOpen } from './grants.js';
+import { notify } from '../notify/index.js';
 
 const ID_RE = /^[a-z0-9][a-z0-9_-]{0,59}$/;
 const SAFE_RE = /^[A-Za-z0-9_.:@/-]{1,120}$/;
 const MAX_OPEN = 50;
 const isObject = v => !!v && typeof v === 'object' && !Array.isArray(v);
-
-// Until BEF-R1: only Kevin. R1 replaces this one function with mayCall and mayOpen.
-function onlyKevin(caller, risk) {
-  return caller === 'kevin' ? { allowed: true, risk, reason: null } : { allowed: false, risk, reason: 'no grant' };
-}
+const isPlain = v => isObject(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 
 /** The answer. The status code hangs on it as a property that is not listed; only the route reads it. */
 function answer(httpStatus, { status, command = null, approval = null, reason = null, risk = null, device = null, online = null, task = null }) {
@@ -36,7 +34,7 @@ class Stop extends Error {
 
 function goodArgs(args) {
   if (args === undefined) return {};
-  if (!isObject(args)) return null;
+  if (!isPlain(args)) return null;
   const values = Object.values(args);
   if (values.length > 20) return null;
   for (const v of values) {
@@ -44,7 +42,7 @@ function goodArgs(args) {
   }
   return args;
 }
-const goodDevice = d => d === undefined || d === null || d === '' || (typeof d === 'string' && d.length <= 60);
+const goodDevice = d => d === undefined || (typeof d === 'string' && d.length <= 60);
 
 /* ---------- target and way (D17) ---------- */
 
@@ -74,8 +72,8 @@ function resolveForServer(action, args) {
 function route(app, entry, kind, device, now) {
   const links = listLinks(now);
   if (kind === 'action') {
-    const l = links.find(x => x.kind === 'app' && x.source === app.id);
-    if (l) return { target: 'app', device: '', online: l.online };
+    const mine = links.filter(x => x.kind === 'app' && x.source === app.id);
+    if (mine.length) return { target: 'app', device: '', online: mine.some(l => l.online) };
   }
   let cands = Array.isArray(entry.on) && entry.on.length ? entry.on : Array.isArray(app.on) && app.on.length ? app.on : null;
   if (!cands) {
@@ -84,9 +82,10 @@ function route(app, entry, kind, device, now) {
       : [];
   }
   const own = ownDevice();
-  const online = d => d === own || links.some(l => l.kind === 'node' && l.source === d && l.online);
+  const nodeLinks = d => links.filter(l => l.kind === 'node' && l.source === d);
+  const online = d => d === own || nodeLinks(d).some(l => l.online);
   let pick;
-  if (device) {
+  if (device !== undefined) {
     if (!cands.includes(device)) throw new Stop(422, `not available on ${device}`);
     pick = device;
   } else {
@@ -94,9 +93,9 @@ function route(app, entry, kind, device, now) {
     pick = cands.find(online) || cands[0];
   }
   if (pick === own) return { target: 'hermes', device: pick, online: true };
-  const link = links.find(l => l.kind === 'node' && l.source === pick);
-  if (!link) throw new Stop(409, `${pick} has no link`, { device: pick, online: false });
-  return { target: 'node', device: pick, online: link.online };
+  const mine = nodeLinks(pick);
+  if (!mine.length) throw new Stop(409, `${pick} has no link`, { device: pick, online: false });
+  return { target: 'node', device: pick, online: mine.some(l => l.online) };
 }
 
 /* ---------- the shared flow ---------- */
@@ -109,10 +108,8 @@ function openCount(now) {
 async function run(kind, { caller, app: appId, name, args, device, formOk }, now) {
   const info = { risk: null, device: null, online: null };
   const toLog = (res, argsLog) => {
-    try {
-      writeAudit({ kind: kind === 'open' ? 'open' : 'act', caller, how: null, app: appId, name, risk: res.risk, device: res.device || null,
-        outcome: res.status, reason: res.reason, args: argsLog, ref: res.command, message: null }, now);
-    } catch (e) { console.error('zentrale: audit', e.message); }
+    writeAudit({ kind: kind === 'open' ? 'open' : 'act', caller, how: null, app: appId, name, risk: res.risk, device: res.device || null,
+      outcome: res.status, reason: res.reason, args: argsLog, ref: res.command, message: null }, now);
     if ((res.status === 'sent' || res.status === 'waiting') && (caller === 'kevin' || caller === 'lina')) countUsage(kind === 'open' ? 'open' : 'act', now);
     return res;
   };
@@ -127,7 +124,7 @@ async function run(kind, { caller, app: appId, name, args, device, formOk }, now
     const risk = kind === 'open' ? 'read' : entry.risk;
     info.risk = risk;
     if (kind === 'action' && app.data === 'lokal') throw new Stop(422, 'lokal apps only open views');
-    const may = kind === 'open' ? onlyKevin(caller, 'read') : onlyKevin(caller, risk);
+    const may = kind === 'open' ? mayOpen(caller, appId, name) : mayCall(caller, appId, name);
     if (!may.allowed) throw new Stop(403, may.reason);
     if (kind === 'action') {
       const declared = isObject(entry.args) ? entry.args : {};
@@ -151,17 +148,37 @@ async function run(kind, { caller, app: appId, name, args, device, formOk }, now
     if (openCount(now) >= MAX_OPEN) throw new Stop(429, 'too many open commands');
 
     const waits = kind === 'action' && (risk === 'outward' || risk === 'critical');
-    const made = createCommand({ app: app.id, kind: kind === 'open' ? 'open' : 'action', name, args: kind === 'open' ? {} : args, rev: app.rev, by: caller,
+    const logArgs = kind === 'open' ? {} : args;
+    const make = () => createCommand({ app: app.id, kind: kind === 'open' ? 'open' : 'action', name, args: logArgs, rev: app.rev, by: caller,
       risk, target: way.target, device: way.device, status: waits ? 'waiting' : 'ready' }, now);
-    let res = { status: 'sent', command: made.id, risk, device: way.device, online: way.online, task: null };
-    let code = 200;
-    if (waits) { res = { ...res, status: 'waiting', approval: made.id }; code = 202; }
-    else if (way.target === 'hermes') {
-      const after = await dispatch(made.id, now);
-      if (after && after.taskId) res.task = after.taskId;
-      if (after && after.approvalId) { res = { ...res, status: 'waiting', approval: after.approvalId }; code = 202; }
+    if (way.target !== 'hermes' || waits) {
+      // The command, its log line and the counter are one transaction: all of them, or none.
+      const res = db.tx(() => {
+        const made = make();
+        const base = { status: 'sent', command: made.id, risk, device: way.device, online: way.online, task: null };
+        return toLog(waits ? answer(202, { ...base, status: 'waiting', approval: made.id }) : answer(200, base), logArgs);
+      });
+      if (waits && caller !== 'kevin' && caller !== 'lina') {
+        const label = entry.label ? String(entry.label) : name;
+        try {
+          await notify(app.data === 'offen'
+            ? { title: `Approve: ${labelOf(app)} · ${label}`, body: entry.confirm ? String(entry.confirm) : label, url: '#/needs', priority: 4, kind: 'agent', ref: 'zc:' + res.command, feed: false }
+            : { title: `${labelOf(app)}: something needs you`, body: 'Open Needs you to decide.', url: '#/needs', priority: 4, kind: 'agent', ref: 'zc:' + res.command, feed: false });
+        } catch (e) { console.error('zentrale: notify', e.message); }
+      }
+      return res;
     }
-    return toLog(answer(code, res), args);
+    // Hermes, ready: hand it over first; the log line and the counter follow the real outcome.
+    const made = make();
+    let after = null;
+    try { after = await dispatch(made.id, now); } catch (e) { console.error('zentrale: dispatch', e.message); }
+    if (!after || after.status !== 'sent') {
+      // Nothing may stay behind: a command that never reached Hermes is ended, not left ready.
+      db.run("UPDATE commands SET status = 'expired', finished_at = ? WHERE id = ? AND status = 'ready'", now, made.id);
+      return toLog(answer(502, { status: 'refused', reason: 'could not hand this over to Hermes', ...info }), logArgs);
+    }
+    const base = { status: 'sent', command: made.id, risk, device: way.device, online: way.online, task: after.taskId };
+    return db.tx(() => toLog(after.approvalId ? answer(202, { ...base, status: 'waiting', approval: after.approvalId }) : answer(200, base), logArgs));
   } catch (e) {
     if (!(e instanceof Stop)) throw e;
     return toLog(answer(e.code, { status: 'refused', reason: e.message, ...info }), args);
@@ -187,24 +204,34 @@ export async function openView({ caller, app, view, device } = {}, now = Date.no
   return run('open', { caller, app, name: view, args: {}, device, formOk }, now);
 }
 
-/** Hands a ready command for Hermes over as a server-op task. Returns the command; BEF-F1 calls it after Kevin's yes. */
+const handing = new Map();
+
+/** Hands a ready command for Hermes over as a server-op task. Returns the command; BEF-F1 calls it after Kevin's yes.
+    Two calls for one command share one hand-over; a failure is thrown and leaves the command ready. */
 export async function dispatch(id, now = Date.now()) {
+  if (handing.has(id)) return handing.get(id);   // claimed before the first await
+  const p = handOver(id, now);
+  handing.set(id, p);
+  try { return await p; } finally { handing.delete(id); }
+}
+
+async function handOver(id, now) {
   const cmd = getCommand(id, now);
   if (!cmd || cmd.status !== 'ready' || cmd.target !== 'hermes') return cmd;
   const app = appOf(cmd.app);
-  const entry = app && Array.isArray(app.actions) ? app.actions.find(x => x && x.id === cmd.name) : null;
-  if (!entry) return cmd;
+  // The command was made and approved for exactly this contract; a changed one never runs under the old yes.
+  if (!app || app.rev !== cmd.rev) throw new Error(`dispatch: the contract of ${cmd.app} changed since ${id} was made`);
+  const entry = Array.isArray(app.actions) ? app.actions.find(x => x && x.id === cmd.name) : null;
+  if (!entry) throw new Error(`dispatch: ${cmd.app}/${cmd.name} is no longer declared`);
   let way;
-  try { way = resolveForServer(entry, cmd.args); } catch { return cmd; }
+  try { way = resolveForServer(entry, cmd.args); } catch (e) { throw new Error(`dispatch: ${e.message}`); }
   const label = entry.label ? String(entry.label) : cmd.name;
-  let task;
-  try {
-    task = await createTask({ kind: 'server-op', title: label, params: way, reason: entry.confirm ? String(entry.confirm) : label }, 'zentrale');
-  } catch (e) { console.error('zentrale: dispatch', e.message); return cmd; }
-  if (!task.approvalId) markSent(id, { taskId: task.id }, now);
-  else if (cmd.decidedBy) {
-    markSent(id, { taskId: task.id }, now);
-    try { decideApproval(task.approvalId, true, cmd.decidedBy); } catch (e) { console.error('zentrale: approval', e.message); }
-  } else markSent(id, { taskId: task.id, approvalId: task.approvalId }, now);
+  const task = await createTask({ kind: 'server-op', title: label, params: way, reason: entry.confirm ? String(entry.confirm) : label }, 'zentrale');
+  const hold = !!task.approvalId && !cmd.decidedBy;
+  if (!markSent(id, hold ? { taskId: task.id, approvalId: task.approvalId } : { taskId: task.id }, now)) {
+    try { cancelTask(task.id); } catch (e) { console.error('zentrale: cancel', e.message); }
+    throw new Error(`dispatch: ${id} ended while its task was made`);
+  }
+  if (task.approvalId && cmd.decidedBy) decideApproval(task.approvalId, true, cmd.decidedBy);
   return getCommand(id, now);
 }

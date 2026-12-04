@@ -115,11 +115,10 @@ test('BEF A1 B2: an outward action waits, a critical one over a link is refused 
 
   for (const p of ['/api/zentrale/act', '/api/zentrale/open']) {
     assert.equal((await post(p, {}, null)).status, 401);
-    const n = audit.listAudit().length;
+    // from BEF-R1 on the refusal of hermes is logged, so the log is not checked here
     assert.equal((await post(p, p.endsWith('act') ? sync : { app: 'vault-app', view: 'vault' }, ops.token)).status, 403);
-    assert.equal(audit.listAudit().length, n);
   }
-  assert.equal(audit.listAudit().length, 0); assert.equal(rowsOf().length, 0);
+  assert.equal(rowsOf().length, 0);
 
   // step 1: no line in the log
   const n1 = audit.listAudit().length;
@@ -309,4 +308,98 @@ test('BEF A1 B3: POST /api/zentrale/open queues a view for the chosen device, a 
   assert.equal(ic.status, 'sent'); assert.equal(ic.approvalId, ir.body.approval);
   assert.equal(audit.listAudit({ limit: 1 })[0].outcome, 'waiting');
   reg.setRegistry(befRegistry());
+});
+
+test('BEF A1 B2: the form check refuses null devices and non-plain arguments before any command or log line, and a given device is always checked', async () => {
+  fresh();
+  const lines = () => audit.listAudit({ limit: 100 }).length;
+  const none = async (res, ...extra) => {
+    assert.equal(res.httpStatus, 400); assert.equal(res.reason, 'malformed request');
+    assert.equal(rowsOf().length, 0); assert.equal(lines(), 0);
+    void extra;
+  };
+  await none(await act({ app: 'desk-tool', action: 'ping', device: null }));
+  await none(await actMod.openView({ caller: 'kevin', app: 'shop-app', view: 'board', device: null }));
+  await none(await act({ app: 'desk-tool', action: 'ping', args: new Date() }));
+  await none(await act({ app: 'desk-tool', action: 'ping', args: new Map() }));
+  const empty = await act({ app: 'desk-tool', action: 'ping', device: '' });
+  assert.equal(empty.httpStatus, 422); assert.equal(empty.reason, 'not available on ');
+  const emptyOpen = await actMod.openView({ caller: 'kevin', app: 'shop-app', view: 'board', device: '' });
+  assert.equal(emptyOpen.httpStatus, 422); assert.equal(emptyOpen.reason, 'not available on ');
+  assert.equal(rowsOf().length, 0); assert.equal(lines(), 2);
+  assert.deepEqual(fetched, []);
+});
+
+test('BEF A1 B3: a hand-over to Hermes happens once, only under the contract it was made for, and its failures reach the caller without leaving a command or a half log behind', async () => {
+  const tn = () => db.all('SELECT * FROM agent_tasks').length;
+  const waitingRestart = async () => {
+    const r = await post('/api/zentrale/act', { app: 'loop-app', action: 'restart', args: { name: 'web' } });
+    assert.equal(r.status, 202);
+    assert.equal(cmds.setReady(r.body.command, { by: phone.id, how: 'typed' }), true);
+    return r.body.command;
+  };
+  const trap = (table, name) => db.exec(`CREATE TRIGGER ${name} BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT, 'boom'); END`);
+  const untrap = name => db.exec(`DROP TRIGGER IF EXISTS ${name}`);
+
+  // two parallel hand-overs of one command: one task, one approval
+  fresh();
+  let id = await waitingRestart();
+  const both = await Promise.all([actMod.dispatch(id), actMod.dispatch(id)]);
+  assert.equal(tn(), 1); assert.equal(db.all('SELECT * FROM approvals').length, 1);
+  assert.deepEqual(both.map(c => c.status), ['sent', 'sent']);
+  assert.equal(db.get('SELECT status FROM approvals').status, 'approved');
+
+  // the contract changed while it waited: nothing is handed over, the command stays ready
+  fresh();
+  id = await waitingRestart();
+  copy(x => { x.apps.find(a => a.id === 'loop-app').rev = 'beftest00002'; });
+  await assert.rejects(actMod.dispatch(id), /contract of loop-app changed/);
+  assert.equal(tn(), 0); assert.equal(cmds.getCommand(id).status, 'ready');
+  reg.setRegistry(befRegistry());
+  copy(x => { x.apps.find(a => a.id === 'loop-app').actions = []; });
+  await assert.rejects(actMod.dispatch(id), /no longer declared/);
+  assert.equal(tn(), 0);
+  reg.setRegistry(befRegistry());
+
+  // creating the task fails: 502, the command is ended, one log line, no count
+  fresh();
+  trap('agent_tasks', 'bef_a1_trap_tasks');
+  try {
+    const f = await post('/api/zentrale/act', { app: 'loop-app', action: 'status' });
+    assert.equal(f.status, 502);
+    assert.deepEqual([f.body.status, f.body.reason, f.body.command, f.body.task], ['refused', 'could not hand this over to Hermes', null, null]);
+  } finally { untrap('bef_a1_trap_tasks'); }
+  assert.deepEqual(rowsOf().map(r => r.status), ['expired']);
+  assert.deepEqual(audit.listAudit({ limit: 10 }).map(l => [l.kind, l.outcome]), [['act', 'refused']]);
+  assert.deepEqual(await usage(), { act: 0, open: 0 });
+  assert.equal(tn(), 0);
+
+  // the log line or the counter fails: the call fails and no command stays behind
+  fresh();
+  const one = await link('Box One', 'box-one'); await one.poll();
+  for (const [table, rest] of [['audit', { act: 0, open: 0 }], ['zentrale_usage', null]]) {
+    trap(table, 'bef_a1_trap_' + table);
+    try { await assert.rejects(act({ app: 'desk-tool', action: 'ping' })); } finally { untrap('bef_a1_trap_' + table); }
+    assert.equal(rowsOf().length, 0);
+    assert.equal(audit.listAudit({ limit: 10 }).length, 0);
+    if (rest) assert.deepEqual(await usage(), rest);
+  }
+  assert.deepEqual((await one.poll()).body.commands, []);
+  const okAgain = await act({ app: 'desk-tool', action: 'ping' });
+  assert.equal(okAgain.status, 'sent');
+
+  // a second pairing of the same device: the fresh one is in touch, so the answer says online
+  fresh();
+  await link('Box One old', 'box-one');
+  const newer = await link('Box One new', 'box-one'); await newer.poll();
+  const on = await act({ app: 'desk-tool', action: 'ping' });
+  assert.deepEqual([on.status, on.device, on.online], ['sent', 'box-one', true]);
+  const view = await actMod.openView({ caller: 'kevin', app: 'shop-app', view: 'board' });
+  assert.deepEqual([view.device, view.online], ['box-one', true]);
+  const s1 = await link('Shop old', 'shop-app', 'app');
+  const s2 = await link('Shop new', 'shop-app', 'app'); await s2.poll();
+  const pub = await act({ app: 'shop-app', action: 'publish' });
+  assert.deepEqual([pub.status, pub.online], ['waiting', true]);
+  void s1;
+  assert.deepEqual(fetched, []);
 });
