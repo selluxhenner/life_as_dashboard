@@ -6,6 +6,8 @@
 import { db } from '../db.js';
 import { listOpenTodos } from '../routes/todos.js';
 import { localDate, localTime, addDays } from '../lib/time.js';
+import { lageBrief } from '../zentrale/lage.js';
+import { sayLage } from '../zentrale/say.js';
 
 /* ---------- small helpers ---------- */
 
@@ -178,6 +180,28 @@ const OVERVIEW = [
   full('was\\s+(?:steht|habe\\s+ich|hab\\s+ich|liegt|ist\\s+los)\\b.*'),
   full('wie\\s+sieht\\s+mein\\s+(?:tag|heute|morgen|plan|kalender)\\b.*')
 ];
+// "How is the Lage": only the whole question, with a free "today" / "heute" at the end (D24).
+const LAGE_TAIL = '(?:\\s+(?:heute|gerade|jetzt|aktuell|today|right\\s+now|now|currently))?';
+const LAGE_DE = [
+  full('(?:wie|was)\\s+ist\\s+die\\s+lage' + LAGE_TAIL),
+  full('wie\\s+sieht\\s+die\\s+lage\\s+aus' + LAGE_TAIL),
+  full('gib\\s+mir\\s+die\\s+lage' + LAGE_TAIL),
+  full('die\\s+lage' + LAGE_TAIL),
+  full('lagebericht' + LAGE_TAIL),
+  full('gib\\s+mir\\s+einen\\s+lagebericht' + LAGE_TAIL),
+  full('wie\\s+steht\\s+es\\s+um\\s+die\\s+ventures' + LAGE_TAIL),
+  full('wie\\s+stehen\\s+die\\s+ventures' + LAGE_TAIL),
+  full('wie\\s+geht\\s+es\\s+den\\s+ventures' + LAGE_TAIL),
+  full('status\\s+der\\s+ventures' + LAGE_TAIL)
+];
+const LAGE_EN = [
+  full('what(?:\'s|\\s+is)\\s+the\\s+situation' + LAGE_TAIL),
+  full('situation\\s+report' + LAGE_TAIL),
+  full('give\\s+me\\s+the\\s+situation\\s+report' + LAGE_TAIL),
+  full('how\\s+are\\s+(?:the|my)\\s+ventures(?:\\s+doing)?' + LAGE_TAIL),
+  full('status\\s+of\\s+the\\s+ventures' + LAGE_TAIL),
+  full('venture\\s+status' + LAGE_TAIL)
+];
 const TASKS_ASK = full('(?:(?:what(?:\'s|\\s+is|\\s+are)?|which|list|show|read|tell|give)\\b.*\\b(?:tasks|todos|to-dos|open tasks)|(?:was|welche|zeig|lies|nenn|sag)\\b.*\\b(?:aufgaben|todos))(?:\\s+(?:right\\s+now|now|today|for\\s+today|please|jetzt|gerade|heute|bitte))?');
 
 function overview(low, world, today, lang) {
@@ -349,6 +373,12 @@ export function planCommand(heard, world, now = new Date()) {
   const lang = langOf(text);
   // two commands in one breath: the model
   if (/\b(?:and|und|then|dann|also|außerdem)\s+(?:add|delete|remove|move|cancel|mark|complete|rename|lösch\w*|füge|trag\w*|verschieb\w*|streich\w*|erinner\w*)\b/i.test(text)) return null;
+  const lageLang = LAGE_DE.some(r => r.test(text)) ? 'de' : LAGE_EN.some(r => r.test(text)) ? 'en' : null;
+  if (lageLang) {
+    if (!world.lage) return null;
+    const say = sayLage(world.lage, lageLang, now.getTime());
+    return { lang: lageLang, kind: 'lage', calls: [{ name: 'lage', input: {} }], done: say, expect: say };
+  }
   if (OVERVIEW.some(r => r.test(text)) || (TASKS_ASK.test(text) && !ADD_LEAD.test(text) && !DEL.test(text))) return overview(text.toLowerCase(), world, today, lang);
   const plan = ADD_LEAD.test(text) ? planAdd(text, today, nowTime, world, lang) : planEdit(text, today, world, lang);
   if (plan && !plan.reply && !plan.done && !plan.ask) return null;
@@ -369,5 +399,7 @@ export function loadWorld(now = new Date()) {
     const s = new Date(e.start), end = new Date(e.end);
     return { id: e.id, kind: e.kind, title: e.title, from: localDate(s), to: localDate(s), time: localTime(s), endTime: localTime(end), allDay: false };
   });
-  return { todos, events };
+  let lage = null;
+  try { lage = lageBrief(now.getTime()); } catch (e) { console.error('templates: lage', e.message); }
+  return { todos, events, lage };
 }
