@@ -22,6 +22,8 @@ import { githubStats } from './hub/github.js';
 import { pullRegistry } from './hub/registry.js';
 import { workbench } from './routes/workbench.js';
 import { workbenchLink, workbenchControl } from './routes/workbench-link.js';
+import { link, links } from './routes/link.js';
+import { zentrale } from './routes/zentrale.js';
 
 export const app = new Hono();
 
@@ -88,6 +90,10 @@ app.get('/api/hub/state', requireDevice, hubState);
 app.use('/api/workbench-link/*', requireWorkbench);
 app.route('/api', workbenchLink);
 
+/* Zentrale link: apps and nodes report here with a link token. The router checks the token itself
+   (requireLink arrives with LAG-A1 and is built into the router in LAG-L1, not here). */
+app.route('/api', link);
+
 /* ---------- everything else needs a device token ---------- */
 const api = new Hono();
 api.use('*', requireAuth);
@@ -104,6 +110,8 @@ api.get('/hub/github', async c => c.json(await githubStats({ fresh: c.req.query(
 api.post('/hub/refresh', async c => c.json(await pullRegistry()));
 api.route('/', workbench);
 api.route('/', workbenchControl);
+api.route('/', links);
+api.route('/', zentrale);
 app.route('/api', api);
 
 app.notFound(c => c.json({ error: 'Not found' }, 404));
