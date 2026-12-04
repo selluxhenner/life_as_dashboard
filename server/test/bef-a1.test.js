@@ -361,18 +361,60 @@ test('BEF A1 B3: a hand-over to Hermes happens once, only under the contract it 
   assert.equal(tn(), 0);
   reg.setRegistry(befRegistry());
 
-  // creating the task fails: 502, the command is ended, one log line, no count
+  // creating the task (or, for a write verb, its approval) fails: 502, the command is rolled back, one log line, no count,
+  // nothing in the queue, no open approval; the command is not ended by hand, sweep is the only way to expiry
+  const queue = async () => (await app.request('/api/tasks/queue?target=hermes', { headers: { Authorization: 'Bearer ' + ops.token } })).json();
+  for (const [table, name, body] of [['agent_tasks', 'tasks', { app: 'loop-app', action: 'status' }], ['approvals', 'approvals', { app: 'loop-app', action: 'restart', args: { name: 'web' } }]]) {
+    fresh();
+    let id = null;
+    if (body.action === 'restart') { id = await waitingRestart(); }
+    trap(table, 'bef_a1_trap_' + name);
+    try {
+      if (id) { await assert.rejects(actMod.dispatch(id), /dispatch: /); assert.equal(cmds.getCommand(id).status, 'ready'); }
+      else {
+        const f = await post('/api/zentrale/act', body);
+        assert.equal(f.status, 502);
+        assert.deepEqual([f.body.status, f.body.reason, f.body.command, f.body.task], ['refused', 'could not hand this over to Hermes', null, null]);
+      }
+    } finally { untrap('bef_a1_trap_' + name); }
+    assert.deepEqual(rowsOf().map(r => r.status), id ? ['ready'] : []);
+    assert.equal(tn(), 0); assert.equal(db.all('SELECT * FROM approvals').length, 0);
+    assert.deepEqual((await queue()).tasks, []);
+    assert.deepEqual(audit.listAudit({ limit: 10 }).map(l => [l.kind, l.outcome]), id ? [['act', 'waiting']] : [['act', 'refused']]);
+    assert.deepEqual(await usage(), id ? { act: 1, open: 0 } : { act: 0, open: 0 });
+  }
+
+  // the marking as sent fails: the task is not left behind
   fresh();
-  trap('agent_tasks', 'bef_a1_trap_tasks');
-  try {
-    const f = await post('/api/zentrale/act', { app: 'loop-app', action: 'status' });
-    assert.equal(f.status, 502);
-    assert.deepEqual([f.body.status, f.body.reason, f.body.command, f.body.task], ['refused', 'could not hand this over to Hermes', null, null]);
-  } finally { untrap('bef_a1_trap_tasks'); }
-  assert.deepEqual(rowsOf().map(r => r.status), ['expired']);
-  assert.deepEqual(audit.listAudit({ limit: 10 }).map(l => [l.kind, l.outcome]), [['act', 'refused']]);
-  assert.deepEqual(await usage(), { act: 0, open: 0 });
-  assert.equal(tn(), 0);
+  id = await waitingRestart();
+  db.exec("CREATE TRIGGER bef_a1_trap_sent BEFORE UPDATE OF status ON commands WHEN NEW.status = 'sent' BEGIN SELECT RAISE(ABORT, 'boom'); END");
+  try { await assert.rejects(actMod.dispatch(id), /dispatch: /); } finally { untrap('bef_a1_trap_sent'); }
+  assert.equal(tn(), 0); assert.equal(db.all('SELECT * FROM approvals').length, 0); assert.equal(cmds.getCommand(id).status, 'ready');
+  assert.deepEqual((await queue()).tasks, []);
+
+  // the log line or the counter fails on the Hermes path: 500-style throw, no task, no command, an empty queue
+  for (const table of ['audit', 'zentrale_usage']) {
+    fresh();
+    trap(table, 'bef_a1_trap_h' + table);
+    try { await assert.rejects(act({ app: 'loop-app', action: 'status' })); } finally { untrap('bef_a1_trap_h' + table); }
+    assert.equal(rowsOf().length, 0); assert.equal(tn(), 0);
+    assert.deepEqual((await queue()).tasks, []);
+    const again = await act({ app: 'loop-app', action: 'status' });
+    assert.equal(again.status, 'sent'); assert.equal(tn(), 1); assert.equal((await queue()).tasks.length, 1);
+  }
+
+  // a full run with Kevin's yes makes no notice of its own and one feed entry at its end
+  fresh();
+  const notices = () => db.all('SELECT * FROM notifications').length;
+  id = await waitingRestart();
+  const feeds = () => db.all('SELECT * FROM lina_feed WHERE ref = ?', 'zc:' + id);
+  const was = notices();
+  await actMod.dispatch(id);
+  assert.equal(notices(), was);
+  db.run("UPDATE agent_tasks SET status = 'done', result = 'ok' WHERE id = ?", cmds.getCommand(id).taskId);
+  assert.equal(cmds.getCommand(id).status, 'done');
+  assert.equal(feeds().length, 1); assert.equal(feeds()[0].body, '');
+  assert.equal(notices(), was);
 
   // the log line or the counter fails: the call fails and no command stays behind
   fresh();
