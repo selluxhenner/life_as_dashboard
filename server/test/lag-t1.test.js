@@ -114,11 +114,11 @@ test('LAG T1 B2: "Wie ist die Lage?" is answered without a model call, with one 
   assert.deepEqual(plan.calls, [{ name: 'lage', input: {} }]);
   const expected = say.sayLage(world.lage, 'de', at.getTime());
   assert.equal(plan.done, expected);
-  assert.equal(plan.expect, expected);
+  assert.equal(plan.expect, undefined, 'nothing is voiced before the tool has run');
   for (const w of ['Alpha', 'Home', 'Solo']) assert.ok(plan.done.includes(w), w);
   assert.ok(plan.done.indexOf('Alpha') < plan.done.indexOf('Home'));
   for (const q of ['Hey Lina, wie ist die Lage heute?', 'Lagebericht']) assert.equal(templates.planCommand(q, world, at).lang, 'de', q);
-  for (const q of ["What's the situation?", 'How are my ventures doing?']) {
+  for (const q of ["What's the situation?", 'What\u2019s the situation?', 'How are my ventures doing?']) {
     const p = templates.planCommand(q, world, at);
     assert.equal(p.lang, 'en', q); assert.equal(p.kind, 'lage', q);
   }
@@ -140,6 +140,8 @@ test('LAG T1 B2: "Wie ist die Lage?" is answered without a model call, with one 
     worst: { name: 'App', state: 'warn', line: 'Backup failed. A restore is running.' } }, { ...base, name: 'Two', kind: 'apps', state: 'ok' }] };
   assert.equal(say.sayLage(multi, 'en', now), 'Multi: 1 thing is waiting for you, first: Pay the bill, Then ship it, App reports: Backup failed, A restore is running. Two: all quiet.');
   assert.equal(say.sayLage(multi, 'en', now).split('. ').length, 2);
+  const quoted = { ventures: [{ ...base, name: 'Q', kind: 'apps', state: 'warn', worst: { name: 'App', state: 'warn', line: 'The service said \u201cBackup failed.\u201d A restore is running.' } }] };
+  assert.equal(say.sayLage(quoted, 'en', now), 'Q: App reports: The service said Backup failed, A restore is running.');
 
   // a warning with every app ok is a warning, not a missing source, in both languages
   const warnOnly = { ventures: [{ ...base, name: 'Quiet', kind: 'apps', state: 'warn', line: 'No source yet' }, { ...base, name: 'Bad', kind: 'apps', state: 'bad', line: 'No source yet' }] };
@@ -157,7 +159,7 @@ test('LAG T1 B2: "Wie ist die Lage?" is answered without a model call, with one 
       return loopFetch(url, ...rest);
     };
     const fresh = templates.planCommand('Wie ist die Lage?', templates.loadWorld(new Date(Date.now())), new Date(Date.now()));
-    assert.ok(!fresh.expect.includes('Disk is full'), 'the guess made before the run is the old state');
+    assert.equal(fresh.expect, undefined, 'no early audio of the old state');
     const r2 = await runner.runDirect(fresh.calls);
     assert.ok(!r2.results.some(r => r.isError));
     assert.match(fresh.done, /Loop App meldet: Disk is full/, 'done follows the state after the tool ran');

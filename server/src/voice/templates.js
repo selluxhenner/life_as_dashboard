@@ -373,13 +373,14 @@ export function planCommand(heard, world, now = new Date()) {
   const lang = langOf(text);
   // two commands in one breath: the model
   if (/\b(?:and|und|then|dann|also|außerdem)\s+(?:add|delete|remove|move|cancel|mark|complete|rename|lösch\w*|füge|trag\w*|verschieb\w*|streich\w*|erinner\w*)\b/i.test(text)) return null;
+  text = text.replace(/[\u2018\u2019\u02bc]/g, "'");   // a typographic apostrophe in a transcript is a plain one
   const lageLang = LAGE_DE.some(r => r.test(text)) ? 'de' : LAGE_EN.some(r => r.test(text)) ? 'en' : null;
   if (lageLang) {
     if (!world.lage) return null;
     const say = sayLage(world.lage, lageLang, now.getTime());
-    // `expect` is the early guess, voiced while the tool runs. `done` is read after the run, when the tool has re-read
-    // loopback, so it is said from the Lage as it is then, not from the one loaded before.
-    return { lang: lageLang, kind: 'lage', calls: [{ name: 'lage', input: {} }], expect: say,
+    // No `expect`: nothing is voiced while the tool runs, since the Lage may change when it re-reads loopback. `done` is
+    // read after the run, so it is said from the Lage as it is then, not from the one loaded before.
+    return { lang: lageLang, kind: 'lage', calls: [{ name: 'lage', input: {} }],
       get done() {
         try { return sayLage(lageBrief(Date.now()), lageLang, now.getTime()); } catch (e) { console.error('templates: lage', e.message); return say; }
       } };
