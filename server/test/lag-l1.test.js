@@ -281,3 +281,91 @@ test('LAG L1 B3: a new ask pushes once, and a private app never puts its text in
   assert.equal(pushes().length, b5);
   noCalls();
 });
+
+test('LAG L1 B1: a link is paired once, a second DELETE and a never paired token are 404, and online counts the epoch', async () => {
+  reset();
+  const shop = await pair({ name: 'Shop App', kind: 'app', id: 'shop-app' });
+  const bare = (await api('POST', '/api/devices/pair', { name: 'bare', platform: 'link', scope: 'link' }, 'test-master-token')).body;
+  const bareId = db.get("SELECT id FROM devices WHERE name = 'bare'").id;
+  assert.equal((await api('DELETE', '/api/links/' + bareId)).status, 404);
+  assert.equal(db.get('SELECT revoked FROM devices WHERE id = ?', bareId).revoked, 0, 'a token that was never paired stays untouched');
+  assert.equal((await api('DELETE', '/api/links/' + shop.id)).status, 200);
+  assert.equal((await api('DELETE', '/api/links/' + shop.id)).status, 404);
+  assert.ok(bare.token);
+
+  const { listLinks } = await import('../src/zentrale/links.js');
+  const again = await pair({ name: 'Shop App', kind: 'app', id: 'shop-app' });
+  db.run('UPDATE links SET seen_at = 0 WHERE id = ?', again.id);
+  assert.equal(listLinks(1).find(l => l.id === again.id).online, true, 'contact at millisecond 0 is contact');
+  assert.equal(listLinks(3 * 60000 - 1).find(l => l.id === again.id).online, true);
+  assert.equal(listLinks(3 * 60000).find(l => l.id === again.id).online, false);
+  db.run('UPDATE links SET seen_at = NULL WHERE id = ?', again.id);
+  assert.equal(listLinks(1).find(l => l.id === again.id).online, false);
+  noCalls();
+});
+
+test('LAG L1 B2: a rejected entry with a hostile id never stops the valid apps, and the size counts the bytes that arrived', async () => {
+  reset();
+  const shop = await pair({ name: 'Shop App', kind: 'app', id: 'shop-app' });
+  const src = { kind: 'app', id: 'shop-app' };
+  const hostile = JSON.parse('{"id":{"toString":null},"lage":{"state":"ok","line":"x"}}');
+  const r = await put(shop.token, picture(src, [{ id: 'shop-app', rev: 'a', lage: lage() }, hostile, { id: ['x'], lage: lage() }, 7, null]));
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.body.apps, 1);
+  assert.equal(r.body.rejected.length, 4);
+  assert.ok(r.body.rejected.every(x => typeof x.id === 'string' && x.reason === 'unknown app'));
+  assert.equal(db.all('SELECT * FROM app_lage').length, 1);
+
+  // no Content-Length: a UTF-8 byte order mark is three bytes that the decoded text no longer shows
+  const stream = bytes => new ReadableStream({ start(c) { c.enqueue(bytes); c.close(); } });
+  const raw = async bytes => (await app.fetch(new Request('http://test.local/api/link/snapshot', {
+    method: 'PUT', headers: { Authorization: 'Bearer ' + shop.token }, body: stream(bytes), duplex: 'half'
+  }))).status;
+  const MAX = 512 * 1024;
+  const json = n => Buffer.from('{"pad":"' + 'a'.repeat(n - 10) + '"}');
+  const bom = Buffer.from([0xEF, 0xBB, 0xBF]);
+  assert.equal(await raw(Buffer.concat([bom, json(MAX)])), 413, 'MAX + 3 bytes with a byte order mark');
+  assert.equal(await raw(json(MAX + 1)), 413);
+  assert.notEqual(await raw(json(MAX)), 413, 'exactly the limit is still read');
+  noCalls();
+});
+
+test('LAG L1 B3: a failed notification store is retried, an old item is not told twice after the feed is cleaned, and event keys never collide', async () => {
+  reset();
+  const shop = await pair({ name: 'Shop App', kind: 'app', id: 'shop-app' });
+  const src = { kind: 'app', id: 'shop-app' };
+  const send = (items, events) => put(shop.token, picture(src, [{ id: 'shop-app', rev: 'p', lage: lage({ items, ...(events ? { events } : {}) }) }]));
+
+  db.exec("CREATE TRIGGER lag_l1_no_push BEFORE INSERT ON notifications BEGIN SELECT RAISE(ABORT, 'disk says no'); END");
+  const origError = console.error; console.error = () => {};
+  let failed;
+  try { failed = await send([ask()]); } finally { console.error = origError; db.exec('DROP TRIGGER lag_l1_no_push'); }
+  assert.equal(failed.status, 503, 'the source is told, so it sends again');
+  assert.equal(pushes().length, 0);
+  assert.equal(feed().length, 0, 'no feed mark is left that would hide the push');
+  assert.equal(db.all('SELECT * FROM app_lage').length, 0);
+  assert.equal(db.get('SELECT snapshot_at FROM links WHERE id = ?', shop.id).snapshot_at, null);
+
+  assert.equal((await send([ask()])).status, 200);
+  assert.equal(pushes().length, 1, 'the retry pushes');
+  assert.equal(feed().length, 1);
+  await send([ask()]);
+  assert.equal(pushes().length, 1);
+
+  // the daily clean-up drops feed rows and notifications after 30 days; the open item is still the same item
+  db.run('DELETE FROM lina_feed'); db.run('DELETE FROM notifications');
+  assert.equal((await send([ask()])).status, 200);
+  assert.equal(pushes().length, 0, 'same key and rev: no second push');
+  assert.equal(feed().length, 0);
+  await send([ask({ rev: 'r2' })]);
+  assert.equal(pushes().length, 1, 'a new rev is a new item');
+
+  const at = Date.now() - 3600000;
+  await send([], [{ key: 'a b', at, title: 'One', level: 'info' }, { key: 'a  b', at, title: 'Two', level: 'info' }, { key: 'k'.repeat(160), at, title: 'Long', level: 'info' }, { key: 'k'.repeat(159) + 'j', at, title: 'Long 2', level: 'info' }]);
+  const ev = feed().filter(x => x.kind === 'event').map(x => x.title).sort();
+  assert.deepEqual(ev, ['Shop App · Long', 'Shop App · Long 2', 'Shop App · One', 'Shop App · Two']);
+  await send([], [{ key: 'a b', at, title: 'One', level: 'info' }, { key: 'a  b', at, title: 'Two', level: 'info' }]);
+  assert.equal(feed().filter(x => x.kind === 'event').length, 4, 'and a second picture adds none');
+  assert.ok(feed().every(x => x.ref.length <= 200));
+  noCalls();
+});
