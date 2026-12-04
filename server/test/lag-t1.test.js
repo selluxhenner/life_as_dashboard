@@ -134,4 +134,32 @@ test('LAG T1 B2: "Wie ist die Lage?" is answered without a model call, with one 
   assert.ok(!run.results.some(r => r.isError), 'no error');
   assert.equal(today(), n0 + 1);
   assert.ok(calls.slice(mark).every(loopback), 'no call outside loopback: no model call');
+
+  // one sentence per venture, even when an app line or a title has several sentences
+  const multi = { ventures: [{ ...base, name: 'Multi', kind: 'apps', state: 'warn', waiting: 1, asks: ['Pay the bill. Then ship it!'],
+    worst: { name: 'App', state: 'warn', line: 'Backup failed. A restore is running.' } }, { ...base, name: 'Two', kind: 'apps', state: 'ok' }] };
+  assert.equal(say.sayLage(multi, 'en', now), 'Multi: 1 thing is waiting for you, first: Pay the bill, Then ship it, App reports: Backup failed, A restore is running. Two: all quiet.');
+  assert.equal(say.sayLage(multi, 'en', now).split('. ').length, 2);
+
+  // a warning with every app ok is a warning, not a missing source, in both languages
+  const warnOnly = { ventures: [{ ...base, name: 'Quiet', kind: 'apps', state: 'warn', line: 'No source yet' }, { ...base, name: 'Bad', kind: 'apps', state: 'bad', line: 'No source yet' }] };
+  assert.equal(say.sayLage(warnOnly, 'de', now), 'Quiet: Warnung. Bad: Problem.');
+  assert.equal(say.sayLage(warnOnly, 'en', now), 'Quiet: warning. Bad: problem.');
+
+  // the spoken answer is made from the Lage the tool run leaves, not the one loaded before: a loopback app turns bad meanwhile
+  const real = Date.now;
+  const loopFetch = globalThis.fetch;
+  try {
+    Date.now = () => real() + 5 * 60000;                       // the 60-second window of refreshLoopback has passed
+    globalThis.fetch = async (url, ...rest) => {
+      const u = String(url && url.url ? url.url : url);
+      if (u === 'http://127.0.0.1:4020/lage') { calls.push(u); return new Response(JSON.stringify({ state: 'bad', line: 'Disk is full', at: Date.now() }), { status: 200 }); }
+      return loopFetch(url, ...rest);
+    };
+    const fresh = templates.planCommand('Wie ist die Lage?', templates.loadWorld(new Date(Date.now())), new Date(Date.now()));
+    assert.ok(!fresh.expect.includes('Disk is full'), 'the guess made before the run is the old state');
+    const r2 = await runner.runDirect(fresh.calls);
+    assert.ok(!r2.results.some(r => r.isError));
+    assert.match(fresh.done, /Loop App meldet: Disk is full/, 'done follows the state after the tool ran');
+  } finally { Date.now = real; globalThis.fetch = loopFetch; }
 });

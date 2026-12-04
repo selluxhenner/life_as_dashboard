@@ -377,7 +377,12 @@ export function planCommand(heard, world, now = new Date()) {
   if (lageLang) {
     if (!world.lage) return null;
     const say = sayLage(world.lage, lageLang, now.getTime());
-    return { lang: lageLang, kind: 'lage', calls: [{ name: 'lage', input: {} }], done: say, expect: say };
+    // `expect` is the early guess, voiced while the tool runs. `done` is read after the run, when the tool has re-read
+    // loopback, so it is said from the Lage as it is then, not from the one loaded before.
+    return { lang: lageLang, kind: 'lage', calls: [{ name: 'lage', input: {} }], expect: say,
+      get done() {
+        try { return sayLage(lageBrief(Date.now()), lageLang, now.getTime()); } catch (e) { console.error('templates: lage', e.message); return say; }
+      } };
   }
   if (OVERVIEW.some(r => r.test(text)) || (TASKS_ASK.test(text) && !ADD_LEAD.test(text) && !DEL.test(text))) return overview(text.toLowerCase(), world, today, lang);
   const plan = ADD_LEAD.test(text) ? planAdd(text, today, nowTime, world, lang) : planEdit(text, today, world, lang);

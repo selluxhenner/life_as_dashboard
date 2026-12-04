@@ -4,11 +4,13 @@ import { localTime } from '../lib/time.js';
 
 const DAY_MS = 24 * 3600000;
 
-/** Plain text: no control characters, one space between words, cut to `max`, no closing . ! or ?. */
+/** Plain text: no control characters, one space between words, inner sentence ends become commas (one sentence per
+ *  venture), cut to `max`, no closing . ! or ?. */
 function clean(v, max) {
   let s = String(v == null ? '' : v).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, ' ').replace(/\s+/g, ' ').trim();
+  s = s.replace(/\s*[.!?]+\s+/gu, ', ');
   if (max && s.length > max) s = s.slice(0, max).trim();
-  return s.replace(/[.!?\s]+$/u, '');
+  return s.replace(/[.!?,\s]+$/u, '');
 }
 
 const count = v => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : 0; };
@@ -46,7 +48,10 @@ function otherVenture(v, de, now) {
     const t = localTime(new Date(since));
     return [de ? `keine Meldung seit ${t}` : `no report since ${t}`];
   }
-  return [clean(v.line, 100) || (v.state === 'bad' ? (de ? 'Problem' : 'problem') : (de ? 'Warnung' : 'warning'))];
+  // lage.js words a warning without any app as "No source yet": that is not what the venture is saying
+  const line = clean(v.line, 100);
+  const fallback = /^no (?:source|status) yet$/i.test(line);
+  return [line && !(fallback && (v.state === 'warn' || v.state === 'bad')) ? line : v.state === 'bad' ? (de ? 'Problem' : 'problem') : (de ? 'Warnung' : 'warning')];
 }
 
 /** brief = lageBrief(); lang 'de' or 'en' (anything else is 'en'). Returns the whole answer as text; never throws. */
