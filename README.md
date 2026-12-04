@@ -242,6 +242,7 @@ curl -X POST https://agentic-os.serviweb.ch/api/dev/run-job -H "Authorization: B
 - **Assistant actions:** Lina may create and change todos, habits, notes, job entries, people and events on your own calendar. Emails, calls, invitations, changes that notify other people and cancellations only ever go to the **approval queue** (Lina → Needs your approval, the notification, or a spoken yes). A spoken yes is matched by fixed words on the server, never by the model, and only for the action she just asked about.
 - **Workbench** can only be given answers it offered itself, for exactly what you saw, once. Its token opens nothing but the link. Lina can prepare an answer; it goes after your yes.
 - **App links.** A `link` token opens nothing but `/api/link/*`; a snapshot that names an app with data class `lokal` is refused as a whole. Text from apps is data, and private apps never appear with their text in a push notification.
+- **Commands and approvals.** Only declared actions run, at most once. `outward` waits for Kevin's yes, `critical` needs the typed name of the action and never runs over a link. Every call and decision is in the log, never with a token.
 - **Room to grow.** Tables carry a `user_id` (always 1 today), so adding more people later means adding a login, not redesigning.
 
 ## Legacy

@@ -303,11 +303,11 @@ Then the command is made with the app's `rev` and `by` equal to the caller. A vi
 
 **The way over Hermes.** The contract has no `via`; target `hermes` applies when the device is the Zentrale's own. The
 action's `run` (plain argv or the `linux` variant) must then be `['agent-ops', <verb>, <arg> …]` with a verb from
-`READ_VERBS` or `WRITE_VERBS` (`server/src/routes/tasks.js`) and at most 6 more elements; otherwise 422 `no way to run
-this on the server`. A placeholder `{name}` is replaced by the checked argument, and every element must then match
+`READ_VERBS` or `WRITE_VERBS` (`server/src/routes/tasks.js`) and at most 6 more elements; otherwise 422
+`no way to run this on the server`. A placeholder `{name}` is replaced by the checked argument, and every element must then match
 `/^[A-Za-z0-9_.:@/-]{1,120}$/`, otherwise 422 `argument <n> is not safe for the server`. `{uid}` and `{home}` are
-filled only by a node, so with them it is `no way to run this on the server`. A view on the own device: 422 `no way to
-open this on the server`. `dispatch` takes a `ready` command with target `hermes` and creates the agent task
+filled only by a node, so with them it is `no way to run this on the server`. A view on the own device: 422
+`no way to open this on the server`. `dispatch` takes a `ready` command with target `hermes` and creates the agent task
 `server-op` (title the action's label, params `{ verb, args }`, reason `confirm` or label), then sets `task_id` and
 `sent`. If the task then waits for Hermes's own approval (a write verb): when the command came through Kevin's yes the
 Zentrale approves it in the same step; otherwise it stays open, `approval_id` is set and the answer is `waiting` with
