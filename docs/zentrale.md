@@ -1,7 +1,8 @@
-# Zentrale 1.0.0
+# Zentrale 1.1.0
 
 How Agentic OS collects the state ("Lage") of all apps into one picture and one sentence per venture. Provided by this
-server as `app-link` 1.0.0 (what apps and nodes send) and `zentrale` 1.0.0 (what the apps read). Apps need no change
+server as `app-link` 1.1.0 (what apps and nodes send, and the commands they pick up) and `zentrale` 1.1.0 (what the apps
+read and trigger). Both contain 1.0.0 unchanged. Apps need no change
 when a new app is declared in the hub registry (`registry.json`).
 
 ```
@@ -33,6 +34,12 @@ Tailscale. The one exception is an app on the server's own computer, which the s
 7. **own-tasks only as numbers.** A venture with `lage: own-tasks` shows counts of Kevin's own tasks and calendar
    hours. Titles never leave that function.
 8. **`off` is set only by the Zentrale.** No source can send state `off`; silence turns into `off` on the server.
+9. **The Zentrale runs nothing.** It never executes an action and never calls a computer. A command is picked up by a
+   link (or handed to Hermes as an agent task) and is handed out at most once.
+10. **No stage is skipped.** `read`, `internal`, `outward` and `critical` apply to every caller, Kevin included.
+    `outward` waits for Kevin's yes; `critical` needs his typed yes and never runs over a link.
+11. **No token in the log.** The `audit` log never holds a token, a code, a hash or a typed text; secrets in arguments
+    are written as `[redacted]`.
 
 ## Pairing (app token)
 
@@ -49,10 +56,11 @@ means contact in the last 3 minutes. A link token without a row in `links` is no
 
 ## app-link 1.0.0 (token scope `link`)
 
+The commands of `app-link` 1.1.0 are under [Commands](#commands).
+
 | Call | |
 |---|---|
 | `PUT /api/link/snapshot` | the picture, at most 512 KB → `{ ok: true, apps, rejected: [{ id, reason }] }` |
-| `GET /api/link/commands` | not there yet: comes with 1.1.0, and is 404 until then |
 
 ```json
 { "v": 1, "at": 1795200000000,
@@ -181,13 +189,238 @@ ventures: [{ id, name, kind, state, line, since, waiting, running, worst, asks, 
 is enough for the whole picture. The instant command answers the question "how are things" in German and English
 with fixed patterns, from that brief, without a model call.
 
-## Tables (migration 0019)
+## Commands
+
+A command is one accepted call to run a declared action or open a declared view. It lives in the table `commands`
+and has exactly one of eight states. No other state exists.
+
+| State | Meaning | Becomes |
+|---|---|---|
+| `waiting` | waits for Kevin's yes | `ready` (yes), `rejected` (no), `expired` (`60 minutes` without a decision) |
+| `ready` | may be picked up (`ready_at` set) | `sent`, or `expired` (`10 minutes` after `ready_at` without pickup) |
+| `sent` | handed out once (`sent_at` set) | `done` (result ok true), `failed` (ok false), `unknown` (`3 minutes` after `sent_at` without a result) |
+| `done` | finished, ok | final |
+| `failed` | finished, not ok | final |
+| `rejected` | Kevin said no | final |
+| `expired` | not decided or not picked up in time | final |
+| `unknown` | no result in time; the command is not repeated | final |
+
+A command of stage `read` or `internal` is born `ready`; one of stage `outward` or `critical` is born `waiting`. For
+target `hermes` there is no `unknown`: the end follows from the agent task. `rejected`, `expired`, `unknown`, `done`
+and `failed` are final: nothing is repeated or made up later. Every move is one `UPDATE` that names the old state in
+its condition, so it succeeds exactly once. A sweep moves due commands to `expired` or `unknown` and writes one `audit`
+line per command (kind `expire`); it runs before every read, every handout and every result, on no schedule.
+
+Every command carries the `rev` of the app's contract, runs at most once, and runs only if the app declares it.
+Arguments are checked against the declared schema and passed one by one (argv), never put into a shell line. A
+declared action is the only thing that runs; there is no "run this command".
+
+### app-link 1.1.0 (token scope `link`)
+
+`app-link` 1.1.0 is 1.0.0 (`PUT /api/link/snapshot`) and these two calls. Both sit behind `requireLink`. The link is
+the row in `links` whose `id` is the token's device id; without it: 404 `Not a paired source`. Every call sets
+`links.seen_at`.
+
+| Call | |
+|---|---|
+| `GET /api/link/commands?wait=25` | → `{ commands: [{ id, app, kind, name, args, rev, by }] }` |
+| `POST /api/link/commands/:id` | `{ ok: boolean, message: string }` → `{ ok: true }` |
+
+**Pick up.** At most 10 commands in state `ready` for this link, oldest first, set to `sent` in one transaction
+(`sent_to` is the link's id) and never handed out again. A link of kind `node` gets commands with target `node` and
+`device` equal to its `source_id`; a link of kind `app` gets commands with target `app` and `app` equal to its
+`source_id`. With none, the call holds the request for at most `min(wait, 25)` seconds and answers as soon as one is
+ready. Without `wait` it is 25; with `wait=0` it answers at once.
+
+**Result.** The body is at most 8 KB. Answers:
+
+| Status | Text | When |
+|---|---|---|
+| 400 | `result: <reason>` | the body is wrong, or `message` is longer than 500 characters |
+| 404 | `No such command` | unknown id, or a command that was not handed to this link |
+| 409 | `Command is <status>` | the command is not `sent` |
+| 200 | `{ ok: true }` | the command becomes `done` or `failed` |
+
+`message` is cleaned (control characters out, white space to one space) and is not stored for an app with data class
+`lokal`. It is text from another machine: shown, never followed.
+
+```json
+{ "commands": [{ "id": "cmd_0123456789abcdef01234567", "app": "desk-tool", "kind": "action", "name": "sync",
+                 "args": { "mode": "fast" }, "rev": "desk-tool012", "by": "lina" }] }
+```
+
+## Act and open
+
+**Who triggers.** The caller is `kevin`, `lina`, `hermes`, `orch` or the id of an app. A token with scope `full`
+(Kevin's apps, the master token) is `kevin`; scope `ops` is `hermes`; any other token is no caller: 401
+`Unauthorized` without a valid token, 403 `This token cannot call actions`. `lina` is never a token: only Lina's tools
+call `act` and `openView` inside the server. A `caller` field in a request is never read. Until the grants layer is
+built, both routes accept only scope `full` and refuse every other caller with `no grant`.
+
+**Routes** (body at most 16 KB):
+
+| Call | Body |
+|---|---|
+| `POST /api/zentrale/act` | `{ app, action, args, device? }` |
+| `POST /api/zentrale/open` | `{ app, view, device? }` |
+
+`mayCall` and `mayOpen` follow the rules in `scripts/rules.mjs` in the hub; if the hub changes the rule, the Zentrale
+must follow. They read the registry and give `{ allowed, risk, reason }`. Unknown things are not allowed (`unknown
+app`, `unknown action`, `unknown view`); a view has stage `read`. Kevin needs no grant, but his stage applies. For
+everyone else: `critical is never granted`; otherwise a grant with `to` equal to the caller must cover the app (equal
+or `*`) and name the action (or `*`) at most up to `max_risk`; for a view any grant for the app is enough; else `no
+grant`. An empty registry allows nothing.
+
+**The ten checks**, in this order. The first failure counts and its reason is written exactly:
+
+| Step | Status | reason |
+|---|---|---|
+| 1. Shape: `app` and `action` match `/^[a-z0-9][a-z0-9_-]{0,59}$/`, `args` is a plain object with at most 20 values (string up to 500 characters, finite number or boolean), `device` is absent or a string up to 60 characters | 400 | `malformed request` (no `audit` line) |
+| 2. Registry loaded (`rev` is not null) | 503 | `registry not loaded` |
+| 3. App known | 404 | `unknown app` |
+| 4. Action known (view: `unknown view`) | 404 | `unknown action` |
+| 5. App with data class `lokal` (only actions) | 422 | `lokal apps only open views` |
+| 6. Right (`mayCall`, view: `mayOpen`) | 403 | the reason of `mayCall`: `no grant` or `critical is never granted` |
+| 7. Arguments against the declared `args` (only actions) | 422 | `undeclared argument <n>`, `missing argument <n>`, `argument <n> is not a <type>` (string, number, boolean), `argument <n> is not one of its values`, `argument <n> looks like a secret` |
+| 8. Target and way | see below | see below |
+| 9. `critical` with target `node` or `app` (only actions) | 422 | `critical actions do not run over a link yet` |
+| 10. Already 50 commands in `waiting`, `ready` or `sent` | 429 | `too many open commands` |
+
+Then the command is made with the app's `rev` and `by` equal to the caller. A view has no arguments and stage `read`.
+
+**Target and way**, in this order:
+
+1. An action of an app that has a paired link of kind `app`: target `app`, device empty; a `device` in the call does
+   not count.
+2. Otherwise the device. Candidates are `on` of the action or view, else `on` of the app; a view with no `on` at all
+   gets every device of the registry with status active. With a `device` in the call only that one counts; if it is
+   not among the candidates: 422 `not available on <device>`. Without it, the first reachable candidate counts, else
+   the first. The own device is always reachable; another one only if its link of kind `node` had contact in the last
+   `3 minutes`. No candidates: 422 `no device to run on`.
+3. If the device is the Zentrale's own: target `hermes`.
+4. Otherwise target `node`. No link of kind `node` for the device: 409 `<device> has no link`. A paired but silent
+   device still gets the command, which expires after `10 minutes`; the answer then has `online` false.
+
+**The way over Hermes.** The contract has no `via`; target `hermes` applies when the device is the Zentrale's own. The
+action's `run` (plain argv or the `linux` variant) must then be `['agent-ops', <verb>, <arg> …]` with a verb from
+`READ_VERBS` or `WRITE_VERBS` (`server/src/routes/tasks.js`) and at most 6 more elements; otherwise 422 `no way to run
+this on the server`. A placeholder `{name}` is replaced by the checked argument, and every element must then match
+`/^[A-Za-z0-9_.:@/-]{1,120}$/`, otherwise 422 `argument <n> is not safe for the server`. `{uid}` and `{home}` are
+filled only by a node, so with them it is `no way to run this on the server`. A view on the own device: 422 `no way to
+open this on the server`. `dispatch` takes a `ready` command with target `hermes` and creates the agent task
+`server-op` (title the action's label, params `{ verb, args }`, reason `confirm` or label), then sets `task_id` and
+`sent`. If the task then waits for Hermes's own approval (a write verb): when the command came through Kevin's yes the
+Zentrale approves it in the same step; otherwise it stays open, `approval_id` is set and the answer is `waiting` with
+`apr_…`. The sweep reads the task of a `sent` command: `done` becomes `done`; `failed`, `cancelled`, `rejected` and
+`expired` become `failed`; `message` is its result (500 characters).
+
+**Stages.** `read` and `internal`: the command is born `ready` (for Hermes `dispatch` runs at once). `outward`: born
+`waiting`, runs only after Kevin's yes. `critical`: never over a link (check 9, Kevin is not asked); over Hermes it is
+born `waiting` and only a typed yes counts. This holds for every caller, `kevin` too.
+
+**Answer.** Both routes return `{ status, command, approval, reason, risk, device, online, task }`:
+
+- `sent` (200): accepted and ready to be picked up, or handed to Hermes. `command` is the id; `approval` and `reason`
+  are null.
+- `waiting` (202): `command` is the id; `approval` is the id under which Kevin decides in the list (the command's, or
+  `apr_…` when Hermes's own approval waits).
+- `refused` (the status of the check): `command` and `approval` are null, `reason` is set, and `error` repeats it.
+- `task` is the id of the agent task for target `hermes`, else null.
+
+Every call after step 1 writes exactly one `audit` line.
+
+```json
+{ "status": "sent", "command": "cmd_0123456789abcdef01234567", "approval": null, "reason": null,
+  "risk": "internal", "device": "box-one", "online": true, "task": null }
+```
+
+```json
+{ "status": "waiting", "command": "cmd_89abcdef0123456789abcdef", "approval": "cmd_89abcdef0123456789abcdef", "reason": null,
+  "risk": "outward", "device": "", "online": true, "task": null }
+```
+
+```json
+{ "status": "refused", "command": null, "approval": null, "reason": "no grant", "error": "no grant",
+  "risk": "outward", "device": null, "online": null, "task": null }
+```
+
+## Waiting list and decisions
+
+`GET /api/zentrale/waiting` (app token) answers `{ at, items, counts: { hub, lina, workbench, command, app } }`.
+Every item has the same shape: `{ id, source, app, title, detail, risk, by, at, expiresAt, href, options: [{ id,
+label, style, yes, text, confirm }] }`; what a source lacks is null, `options` then `[]`. The id is the source's, its
+prefix shows it:
+
+| Source | Id | From |
+|---|---|---|
+| `hub` | `apr_…` | `pendingApprovals()`; title `Approve: <verb> <args>` or the title of the task the approval belongs to; stage `outward` |
+| `lina` | `act_…` | `pendingActions()`; title is the summary, detail the preview; stage `outward` |
+| `workbench` | `wbk_…` | `workbenchControl(now).items` with level `ask`, with options and no decision on its way; options unchanged |
+| `command` | `cmd_…` | commands in `waiting`; title `<App>: <label>`; detail is the action's `confirm`, then the arguments as `name=value`; `expiresAt` is `created_at` plus `60 minutes` |
+| `app` | `zli_…` | items from the Lage with level `ask`; no options, but an `href` |
+
+`hub`, `lina` and `command` have the options `approve` (`Approve`, style `primary`, `yes` true, `text` `none`) and
+`reject` (`Reject`, style `danger`, `text` `none`). For `critical`, `approve` has `text` `required`, `yes` false and
+`confirm` `Type <id> to approve`. Newest first, at most 100. No token is in the answer.
+
+`POST /api/zentrale/waiting/:id/decide` with `{ option, text? }` (app token, body at most 16 KB, `text` at most 2000
+characters) calls the existing path of the source by the prefix: `apr_` `decideApproval`, `act_` `decideAction`, `wbk_`
+`decideItem`, `cmd_` `decideCommand`. The result is what the source returns: `200 { ok: true, id, source, result }`.
+
+| Status | Text |
+|---|---|
+| 409 | `Decide this in the app itself` (an `zli_` id) |
+| 404 | `Nothing waiting with this id` |
+| 400 | `No such option` (`apr_`, `act_` and `cmd_` know only `approve` and `reject`) |
+| 409 | `Command is <status>` (a command that is not `waiting`) |
+| 403 | `A critical action needs a typed yes` (a spoken yes for a `critical` command) |
+| 409 | `Too late for a spoken yes. Decide it in Needs you.` |
+| 403 | `Type <id> to approve` (`critical` without the exact typed id of the action) |
+
+An error of the source passes through with its status and text; if `decideAction` returns `{ error }` it is a 409 with
+that text. A spoken yes or no counts only if the stage is `outward`, the command's `by` is `lina`, and it is at most
+`120 seconds` old (from `created_at`); it comes only from the fixed words of the voice path, with `by` `lina-voice`,
+never from the model. A `critical` approve needs `how` typed, a token with scope `full` and a paired device (not
+`master`), and `text` exactly equal to the id of the action. `approve` sets `ready` and, for target `hermes`, calls
+`dispatch`; `reject` sets `rejected`. The existing routes for approvals, agent actions and the Workbench, and Lina's
+tool `decide_approval`, stay beside it as they are.
+
+## Audit
+
+Every call to `act` or `open` after check 1, every decision, every result and every expiry writes one line to the table
+`audit`: `{ id, at, kind, caller, how, app, name, risk, device, outcome, reason, args, ref, message }`. `kind` is `act`,
+`open`, `decide`, `result` or `expire`. `outcome` is `sent`, `waiting`, `refused`, `approved`, `rejected`, `done`,
+`failed`, `expired` or `unknown`. `ref` is the id of the command or item. A token, a code, a hash or a typed text is
+never written. `args` are cleaned: strings are cut to 80 characters and whatever looks secret becomes `[redacted]`. A
+name matching `token|secret|passw|api_?key|auth|cookie|bearer` (any case) looks secret, so does a value that starts
+with `aos1.`, `sk-`, `ghp_`, `gho_`, `xox` or `Bearer `, or that is 32 or more characters of `[A-Za-z0-9+/_=-]` without
+white space. `message` (at most 200 characters) is kept only for apps with data class `offen`; for `privat` and `lokal`
+it stays null.
+
+`GET /api/zentrale/audit?limit=50&before=<id>` (app token) answers `{ lines: [...] }`, newest first, `limit` at most
+200. Lines are never changed or deleted, and no route writes to the log.
+
+## Counter, feed and push
+
+- **Counter.** `act` counts once per call with status `sent` or `waiting` and caller `kevin` or `lina` (`zentrale_usage.act`);
+  `open` counts the same way (`zentrale_usage.open`). `refused` and other callers do not count.
+- **Feed.** When a command becomes `done`, `failed`, `expired` or `unknown`, exactly one feed entry is made (source
+  `zentrale`, title `<App> · <label>: done|failed|expired|no answer`, level good for `done`, else warn, url `#/needs`,
+  ref `zc:<id>`). The text of a result is never in the feed.
+- **Push.** Only when a command is born `waiting` and the caller is neither `kevin` nor `lina`. For data class `offen`
+  the title is `Approve: <App> · <label>` and the body the `confirm` or the label; for `privat` the title is `<App>:
+  something needs you` and the body `Open Needs you to decide.` Results, expiries and refusals never push. A failure of
+  the push or the feed does not stop the call.
+
+## Tables (migrations 0019 and 0020)
 
 | Table | Holds |
 |---|---|
 | `links` | one row per paired link: `id` (the token's device id), `user_id`, `name`, `kind`, `source_id`, `seen_at`, `snapshot_at`, `created_at` |
 | `app_lage` | the newest state from outside per `(user_id, app_id, device)`: `source` (link or loopback), `link_id`, `rev`, `lage` (JSON), `at` |
 | `zentrale_usage` | per `(user_id, date)`: `lage`, `act`, `open` counters |
+| `commands` | one row per accepted command (migration 0020): `id` (`cmd_` and 24 hex characters), `user_id`, `app`, `kind` (`action` or `open`), `name`, `args` (JSON), `rev`, `by`, `risk`, `target` (`node`, `app` or `hermes`), `device`, `status`, `decided_by`, `decided_how` (`typed` or `word`), `decided_at`, `ready_at`, `sent_at`, `sent_to` (`links.id`), `finished_at`, `ok`, `message`, `task_id`, `approval_id`, `created_at` |
+| `audit` | the log (migration 0020): `id`, `user_id`, `at`, `kind`, `caller`, `how`, `app`, `name`, `risk`, `device`, `outcome`, `reason`, `args`, `ref`, `message`; indexes on `commands` `(target, device, status)` and `(status, created_at)`, on `audit` `(at)` |
 
 States from `workbench-link`, `health` and `ops-reports` are derived on each read and never stored. Every table keeps
 `user_id`. The registry itself is pulled from the hub repo with the other hub files and kept in
