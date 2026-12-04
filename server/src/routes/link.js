@@ -1,7 +1,36 @@
 // Zentrale link routes. Docs: docs/zentrale.md.
-// `link`  (token scope link): PUT /api/link/snapshot and the later /api/link/* calls. Filled by LAG-L1.
-// `links` (app token):        POST/GET /api/links, DELETE /api/links/:id. Filled by LAG-L1.
+// `link`  (token scope link): PUT /api/link/snapshot. Every other /api/link/* path is 404 and never falls through.
+// `links` (app token):        POST/GET /api/links, DELETE /api/links/:id.
 import { Hono } from 'hono';
+import { HttpError } from '../http.js';
+import { requireLink } from '../auth.js';
+import { pairLink, unpairLink, listLinks, putLinkSnapshot } from '../zentrale/links.js';
+
+const MAX_SNAPSHOT = 512 * 1024;
+const MAX_PAIR = 2048;
+
+/** The body as text, at most max bytes. */
+async function text(c, max) {
+  if (Number(c.req.header('Content-Length') || 0) > max) throw new HttpError(413, 'Too large');
+  const t = await c.req.text();
+  if (Buffer.byteLength(t) > max) throw new HttpError(413, 'Too large');
+  return t;
+}
 
 export const link = new Hono();
+link.use('/link/*', requireLink);
+link.put('/link/snapshot', async c => {
+  let body;
+  try { body = JSON.parse(await text(c, MAX_SNAPSHOT)); } catch (e) { if (e instanceof HttpError) throw e; throw new HttpError(400, 'snapshot: not JSON'); }
+  return c.json(await putLinkSnapshot(c.get('user').deviceId, body));
+});
+link.all('/link/*', () => { throw new HttpError(404, 'Not found'); });
+
 export const links = new Hono();
+links.post('/links', async c => {
+  let body;
+  try { body = JSON.parse(await text(c, MAX_PAIR)); } catch (e) { if (e instanceof HttpError) throw e; throw new HttpError(400, 'Invalid JSON'); }
+  return c.json(pairLink(body && typeof body === 'object' && !Array.isArray(body) ? body : {}), 201);
+});
+links.get('/links', c => c.json({ links: listLinks() }));
+links.delete('/links/:id', c => { unpairLink(c.req.param('id')); return c.json({ ok: true }); });
