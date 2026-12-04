@@ -5,6 +5,7 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parse } from 'yaml';
 import { config } from '../config.js';
+import { setRegistry, setRegistryError, zentraleRegistry } from '../zentrale/registry.js';
 
 const FILE = () => resolve(config.dataDir, 'hub-registry.json');
 let current = null;
@@ -50,6 +51,11 @@ export async function pullRegistry() {
     devices = (d && d.devices) || [];
     pulledAt = Date.now();
   } catch (e) { error = e.message.slice(0, 200); }
+  // registry.json stands on its own: a failure here never touches the lists above.
+  try {
+    const r = setRegistry(await fetchFile('registry.json'));
+    if (!r.ok) setRegistryError(r.error);
+  } catch (e) { setRegistryError(e.message); }
   const services = await Promise.all(projects.map(async pr => {
     const base = { id: pr.id, name: pr.name || pr.id, role: pr.role || '', repo: pr.repo || null, runsOn: pr.runs_on || [], health: pr.health || null, vaultNote: pr.vault_note || null };
     if (!pr.health) return { ...base, status: 'none' };
@@ -60,7 +66,8 @@ export async function pullRegistry() {
   try { writeFileSync(FILE(), JSON.stringify(current)); } catch (e) { console.error('hub registry: save', e.message); }
   // a service that was up at the last check and isn't now: Lina takes a look and may propose a fix (agent/watch.js)
   import('../agent/watch.js').then(w => w.watchServices(prev.services, services)).catch(e => console.error('hub registry: watch', e.message));
-  return { pulled: !error, projects: projects.length, up: services.filter(s => s.status === 'up').length, error };
+  const z = zentraleRegistry();
+  return { pulled: !error, projects: projects.length, up: services.filter(s => s.status === 'up').length, error, zentrale: { rev: z.rev, error: z.error } };
 }
 
 /** What the Hub tab shows: services with their last check, and the registry's devices. */
