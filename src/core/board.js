@@ -1,10 +1,11 @@
 // The Plan board: every task as a Kanban card, grouped by project.
-// Projects come from the hub registry (selluxhenner/hub projects.yaml) plus "Private" and any project Kevin adds.
+// Projects come from the server (the registry) plus "Private" and any project Kevin adds.
 // A task's column is `status`; tasks from before the board (or edited by an old app) have none and read as
 // To do, or Done when they are done. Pure functions of the state — covered by tests/board.test.js.
 import { state, save } from './store.js';
 import { liveTasks, updateTask, archivedTask } from './model.js';
 import { linked, updateCapture } from '../features/capture/captures.js';
+import { remote } from './remote.js';
 
 export const STATUSES = [
   { key: 'backlog', label: 'Backlog' },
@@ -13,19 +14,21 @@ export const STATUSES = [
   { key: 'done', label: 'Done' }
 ];
 
-/* kind: private = Kevin's own life, next = nextup (the startup), project = a code project from the hub registry.
-   repo = folder name Workbench reports for its sessions. */
-export const HUB_PROJECTS = [
-  { id: 'private', name: 'Private', kind: 'private' },
-  { id: 'nextup', name: 'nextup', kind: 'next', repo: 'nextup' },
-  { id: 'life-os', name: 'LIFE OS', kind: 'project', repo: 'life_as_dashboard' },
-  { id: 'workbench', name: 'Workbench', kind: 'project', repo: 'workbench' },
-  { id: 'hermes', name: 'Hermes', kind: 'project', repo: 'open_claw' },
-  { id: 'hub', name: 'Hub', kind: 'project', repo: 'hub' },
-  { id: 'agentic-os-framework', name: 'Agentic OS', kind: 'project', repo: 'agentic-os' },
-  { id: 'obsidian_vault', name: 'Vault', kind: 'project', repo: 'obsidian_vault' },
-  { id: 'bank_berlin', name: 'Finanzen Berlin', kind: 'private', repo: 'bank_berlin' }
-];
+/* The project list comes from the server (GET /api/zentrale/projects, kept on the device by remote()).
+   kind: private = Kevin's own life, next = nextup (the startup), project = a code project.
+   repo = folder name Workbench reports for its sessions. What the server does not know is this small table. */
+const OWN = { hermes: { repo: 'open_claw' }, bank_berlin: { kind: 'private' } };
+
+/* data: the answer of GET /api/zentrale/projects, or null. Private always comes first. */
+export function registryProjects(data) {
+  const out = [{ id: 'private', name: 'Private', kind: 'private' }];
+  const list = data && typeof data === 'object' && Array.isArray(data.projects) ? data.projects : [];
+  for (const p of list) {
+    if (!p || typeof p !== 'object' || !p.id || p.id === 'private' || out.some(x => x.id === p.id)) continue;
+    out.push({ id: p.id, name: p.name || p.id, kind: p.venture === 'nextup' ? 'next' : 'project', repo: p.folder, ...OWN[p.id] });
+  }
+  return out;
+}
 export const KINDS = [
   { value: 'all', label: 'All' },
   { value: 'private', label: 'Private' },
@@ -35,9 +38,9 @@ export const KINDS = [
 
 const slug = s => s.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
 
-/* Registry projects, then ones Kevin added on the board, then any project name only found on a task. */
+/* Server projects, then ones Kevin added on the board, then any project name only found on a task. */
 export function projects() {
-  const out = [...HUB_PROJECTS];
+  const out = registryProjects(remote('zentrale-projects', '/api/zentrale/projects', 15 * 60000).data);
   for (const p of (state.board && state.board.projects) || []) if (!out.some(x => x.id === p.id)) out.push(p);
   for (const t of liveTasks()) if (t.project && !out.some(x => x.id === t.project)) out.push({ id: t.project, name: t.project, kind: 'project' });
   return out;
