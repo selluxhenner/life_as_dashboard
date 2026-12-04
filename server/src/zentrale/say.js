@@ -8,7 +8,7 @@ const DAY_MS = 24 * 3600000;
  *  venture), cut to `max`, no closing . ! or ?. */
 function clean(v, max) {
   let s = String(v == null ? '' : v).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, ' ').replace(/\s+/g, ' ').trim();
-  s = s.replace(/\s*[.!?]+[\s"'”’»)\]]*\s(?=\S)/gu, ', ').replace(/["“”„«»]/gu, '');
+  s = s.replace(/\s*[.!?]+[\s"'“”„‘’»«›‹)\]]*\s(?=\S)/gu, ', ').replace(/["“”„«»]/gu, '');
   if (max && s.length > max) s = s.slice(0, max).trim();
   return s.replace(/[.!?,\s]+$/u, '');
 }

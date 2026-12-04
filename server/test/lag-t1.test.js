@@ -114,7 +114,7 @@ test('LAG T1 B2: "Wie ist die Lage?" is answered without a model call, with one 
   assert.deepEqual(plan.calls, [{ name: 'lage', input: {} }]);
   const expected = say.sayLage(world.lage, 'de', at.getTime());
   assert.equal(plan.done, expected);
-  assert.equal(plan.expect, undefined, 'nothing is voiced before the tool has run');
+  assert.equal(plan.expect, expected);
   for (const w of ['Alpha', 'Home', 'Solo']) assert.ok(plan.done.includes(w), w);
   assert.ok(plan.done.indexOf('Alpha') < plan.done.indexOf('Home'));
   for (const q of ['Hey Lina, wie ist die Lage heute?', 'Lagebericht']) assert.equal(templates.planCommand(q, world, at).lang, 'de', q);
@@ -143,6 +143,13 @@ test('LAG T1 B2: "Wie ist die Lage?" is answered without a model call, with one 
   const quoted = { ventures: [{ ...base, name: 'Q', kind: 'apps', state: 'warn', worst: { name: 'App', state: 'warn', line: 'The service said \u201cBackup failed.\u201d A restore is running.' } }] };
   assert.equal(say.sayLage(quoted, 'en', now), 'Q: App reports: The service said Backup failed, A restore is running.');
 
+  const german = { ventures: [{ ...base, name: 'De', kind: 'apps', state: 'warn', worst: { name: 'Dienst', state: 'warn', line: 'Der Dienst meldet \u201eBackup fehlgeschlagen.\u201c Eine Wiederherstellung l\u00e4uft.' } }] };
+  assert.equal(say.sayLage(german, 'de', now).split('. ').length, 1);
+  assert.equal(say.sayLage(german, 'de', now), 'De: Dienst meldet: Der Dienst meldet Backup fehlgeschlagen, Eine Wiederherstellung l\u00e4uft.');
+  // a typographic apostrophe in a saved title stays as dictated
+  const addPlan = templates.planCommand('add a todo Call Kevin\u2019s mom tomorrow', world, at);
+  assert.equal(addPlan.calls[0].input.title, 'Call Kevin\u2019s mom');
+
   // a warning with every app ok is a warning, not a missing source, in both languages
   const warnOnly = { ventures: [{ ...base, name: 'Quiet', kind: 'apps', state: 'warn', line: 'No source yet' }, { ...base, name: 'Bad', kind: 'apps', state: 'bad', line: 'No source yet' }] };
   assert.equal(say.sayLage(warnOnly, 'de', now), 'Quiet: Warnung. Bad: Problem.');
@@ -159,9 +166,10 @@ test('LAG T1 B2: "Wie ist die Lage?" is answered without a model call, with one 
       return loopFetch(url, ...rest);
     };
     const fresh = templates.planCommand('Wie ist die Lage?', templates.loadWorld(new Date(Date.now())), new Date(Date.now()));
-    assert.equal(fresh.expect, undefined, 'no early audio of the old state');
+    assert.equal(typeof fresh.expect, 'string');
     const r2 = await runner.runDirect(fresh.calls);
     assert.ok(!r2.results.some(r => r.isError));
     assert.match(fresh.done, /Loop App meldet: Disk is full/, 'done follows the state after the tool ran');
+    assert.notEqual(fresh.done, fresh.expect, 'the early sentence differs, so the voice path drops it');
   } finally { Date.now = real; globalThis.fetch = loopFetch; }
 });
