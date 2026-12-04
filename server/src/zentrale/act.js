@@ -4,21 +4,18 @@
 import { db } from '../db.js';
 import { createTask, READ_VERBS, WRITE_VERBS } from '../routes/tasks.js';
 import { decideApproval } from '../routes/approvals.js';
-import { zentraleRegistry, appOf, ownDevice } from './registry.js';
+import { zentraleRegistry, appOf, ownDevice, labelOf } from './registry.js';
 import { listLinks } from './links.js';
 import { countUsage } from './usage.js';
 import { createCommand, getCommand, markSent, sweep } from './commands.js';
 import { writeAudit, looksSecret } from './audit.js';
+import { mayCall, mayOpen } from './grants.js';
+import { notify } from '../notify/index.js';
 
 const ID_RE = /^[a-z0-9][a-z0-9_-]{0,59}$/;
 const SAFE_RE = /^[A-Za-z0-9_.:@/-]{1,120}$/;
 const MAX_OPEN = 50;
 const isObject = v => !!v && typeof v === 'object' && !Array.isArray(v);
-
-// Until BEF-R1: only Kevin. R1 replaces this one function with mayCall and mayOpen.
-function onlyKevin(caller, risk) {
-  return caller === 'kevin' ? { allowed: true, risk, reason: null } : { allowed: false, risk, reason: 'no grant' };
-}
 
 /** The answer. The status code hangs on it as a property that is not listed; only the route reads it. */
 function answer(httpStatus, { status, command = null, approval = null, reason = null, risk = null, device = null, online = null, task = null }) {
@@ -127,7 +124,7 @@ async function run(kind, { caller, app: appId, name, args, device, formOk }, now
     const risk = kind === 'open' ? 'read' : entry.risk;
     info.risk = risk;
     if (kind === 'action' && app.data === 'lokal') throw new Stop(422, 'lokal apps only open views');
-    const may = kind === 'open' ? onlyKevin(caller, 'read') : onlyKevin(caller, risk);
+    const may = kind === 'open' ? mayOpen(caller, appId, name) : mayCall(caller, appId, name);
     if (!may.allowed) throw new Stop(403, may.reason);
     if (kind === 'action') {
       const declared = isObject(entry.args) ? entry.args : {};
@@ -155,7 +152,17 @@ async function run(kind, { caller, app: appId, name, args, device, formOk }, now
       risk, target: way.target, device: way.device, status: waits ? 'waiting' : 'ready' }, now);
     let res = { status: 'sent', command: made.id, risk, device: way.device, online: way.online, task: null };
     let code = 200;
-    if (waits) { res = { ...res, status: 'waiting', approval: made.id }; code = 202; }
+    if (waits) {
+      res = { ...res, status: 'waiting', approval: made.id }; code = 202;
+      if (caller !== 'kevin' && caller !== 'lina') {
+        const label = entry.label ? String(entry.label) : name;
+        try {
+          await notify(app.data === 'offen'
+            ? { title: `Approve: ${labelOf(app)} · ${label}`, body: entry.confirm ? String(entry.confirm) : label, url: '#/needs', priority: 4, kind: 'agent', ref: 'zc:' + made.id, feed: false }
+            : { title: `${labelOf(app)}: something needs you`, body: 'Open Needs you to decide.', url: '#/needs', priority: 4, kind: 'agent', ref: 'zc:' + made.id, feed: false });
+        } catch (e) { console.error('zentrale: notify', e.message); }
+      }
+    }
     else if (way.target === 'hermes') {
       const after = await dispatch(made.id, now);
       if (after && after.taskId) res.task = after.taskId;
