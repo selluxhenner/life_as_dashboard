@@ -18,6 +18,8 @@ An ops token gets `403` on every other route. Neither ops token can approve or r
 Tokens are paired with `POST /api/devices/pair {name, platform, scope}` and revoked with `DELETE /api/devices/:id`,
 both with the master token only.
 
+**Commands.** A token with scope `full` (Kevin) or `ops` (Hermes, only what `grants` allows) triggers declared actions and views with `POST /api/zentrale/act` and `POST /api/zentrale/open`. There are four stages (`read`, `internal`, `outward`, `critical`); `outward` waits for Kevin's yes and `critical` needs his typed yes. Every call and decision is in the log (`GET /api/zentrale/audit`). More in [zentrale.md](zentrale.md).
+
 `GET /api/health` needs no token: `{ ok: true, version }`.
 
 ## hub-state 1.0.0
