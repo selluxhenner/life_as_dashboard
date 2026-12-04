@@ -1,7 +1,8 @@
 // Lina's hands-free turn: one request per spoken exchange ("Hey Lina, …" on the phone or the desktop), so the caller
 // needs no streaming. Audio in → transcript → agent (or a spoken yes/no to a waiting invite) → reply + mp3 out.
 // The yes/no to an outward action is matched here with fixed word lists, never by the model, so nothing an email or a
-// web page says can approve anything: only Kevin's own short spoken answer right after Lina's question.
+// web page says can approve anything: only Kevin's own short spoken answer right after Lina's question. A command of
+// the Zentrale (cmd_) is decided the same way, by decideCommand alone, and only when it is the one thing she asked about.
 import { db } from '../db.js';
 import { uid } from '../lib/crypto.js';
 import { runAgent, runDirect, recordExchange, decideAction, quickFor, warmQuick } from '../agent/runner.js';
@@ -14,6 +15,7 @@ import { synthesize, transcribe } from './speech.js';
 import { getTask } from '../routes/tasks.js';
 import { decideApproval } from '../routes/approvals.js';
 import { workbenchItem, yesOption, decideItem } from '../workbench/link.js';
+import { decideCommand } from '../zentrale/waiting.js';
 
 /* What Kevin was just listening to, so a spoken follow-up like "tell me more about the second one" makes sense. */
 export function voiceContext(kind) {
@@ -102,6 +104,11 @@ const SAY = {
   en: { no: 'Okay, I’ll leave it.', fail: 'That didn’t work: ', empty: 'Yes?', done: 'Done.' },
   de: { no: 'Okay, ich lasse es.', fail: 'Das hat nicht geklappt: ', empty: 'Ja?', done: 'Erledigt.' }
 };
+// what a spoken yes or no did to a command of the Zentrale (D27)
+const COMMAND_SAY = {
+  en: { yes: 'Approved, it’s on its way.', no: 'Rejected.' },
+  de: { yes: 'Freigegeben, es ist unterwegs.', no: 'Abgelehnt.' }
+};
 // what a "yes" did, per tool
 const DONE = {
   send_invite: { en: 'Done, the invite is on its way.', de: 'Erledigt, die Einladung ist unterwegs.' },
@@ -121,6 +128,19 @@ function taskWaits(runId) {
     .filter(t => t && t.status === 'awaiting_approval')
     .map(t => ({ id: t.id, summary: 'Approve: ' + t.title }));
 }
+/* Commands the tool act left waiting in this run (D26: { id, summary }); they join awaiting like her queued actions. */
+function commandWaits(runId) {
+  return db.all("SELECT result FROM agent_actions WHERE run_id = ? AND tool = 'act' AND status = 'done' ORDER BY created_at", runId)
+    .map(a => { try { return JSON.parse(a.result).waiting; } catch { return null; } })
+    .filter(w => w && typeof w.id === 'string' && /^cmd_[0-9a-f]{24}$/.test(w.id));
+}
+
+/* Commands wait for Kevin's yes and Lina cannot give it: if what he said is no fixed yes or no, she sends him to Needs you. */
+function commandContext(ids) {
+  const list = ids.filter(id => /^cmd_/.test(id));
+  return list.length ? `\nThese commands (${list.join(', ')}) wait for Kevin's yes. You cannot approve or reject them and no tool can; tell Kevin in one short sentence that he decides them on the Needs you page.` : '';
+}
+
 const waitingTasks = ids => ids.filter(id => /^tsk_/.test(id)).map(getTask).filter(t => t && t.status === 'awaiting_approval');
 
 /* He answered a Workbench ask in words ("restart it", "tell it to use the old API"): the model needs to know which. */
@@ -240,8 +260,9 @@ export async function linaTurn({ audio, type, prepared: prepId, conversationId, 
   let tools = [], ui = [];
   const waiting = awaiting.length ? db.all(`SELECT id, tool FROM agent_actions WHERE status = 'pending' AND id IN (${awaiting.map(() => '?').join(',')})`, ...awaiting) : [];
   const tasks = waitingTasks(awaiting);
+  const cmd = awaiting.length === 1 && /^cmd_/.test(awaiting[0]) ? awaiting[0] : null;
   const ask = waiting.length || tasks.length ? null : waitingAsk(awaiting);
-  const yn = waiting.length || tasks.length || ask ? yesNo(heard) : null;
+  const yn = waiting.length || tasks.length || ask || cmd ? yesNo(heard) : null;
 
   if (!heard) {
     if (!viaWake || !raw.trim()) return { heard: '', reply: '', lang, conversationId: cid, awaiting: [], listen: false, audio: null };
@@ -257,20 +278,28 @@ export async function linaTurn({ audio, type, prepared: prepId, conversationId, 
     return { heard, reply: '', lang, conversationId: cid, awaiting: [], tools: [], listen: false, audio: null, end: true, ms: { stt: t1 - t0, think: 0, voice: 0 } };
   } else if (yn) {
     lang = yn.lang;
-    const errors = [];
-    for (const a of waiting) {
-      const r = await decideAction(a.id, yn.answer === 'yes');
-      if (r.error) errors.push(r.error);
+    if (cmd) {
+      // one outward command Lina just asked about: only decideCommand says whether the word counts (D20)
+      try {
+        await decideCommand(cmd, yn.answer === 'yes' ? 'approve' : 'reject', { by: 'lina-voice', how: 'word' });
+        reply = COMMAND_SAY[lang][yn.answer];
+      } catch (e) { reply = e.message; }
+    } else {
+      const errors = [];
+      for (const a of waiting) {
+        const r = await decideAction(a.id, yn.answer === 'yes');
+        if (r.error) errors.push(r.error);
+      }
+      for (const t of tasks) {
+        try { decideApproval(t.approvalId, yn.answer === 'yes', 'lina-voice'); } catch (e) { errors.push(e.message); }
+      }
+      if (ask && yn.answer === 'yes') {
+        try { decideItem(ask.id, yesOption(ask).id, { by: 'lina-voice' }); } catch (e) { errors.push(e.message); }
+      }
+      const kinds = [...new Set([...waiting.map(a => a.tool), ...tasks.map(() => 'start_task'), ...(ask ? ['workbench_decide'] : [])])];
+      reply = errors.length ? SAY[lang].fail + errors[0] : yn.answer === 'no' ? SAY[lang].no
+        : kinds.length === 1 && DONE[kinds[0]] ? DONE[kinds[0]][lang] : SAY[lang].done;
     }
-    for (const t of tasks) {
-      try { decideApproval(t.approvalId, yn.answer === 'yes', 'lina-voice'); } catch (e) { errors.push(e.message); }
-    }
-    if (ask && yn.answer === 'yes') {
-      try { decideItem(ask.id, yesOption(ask).id, { by: 'lina-voice' }); } catch (e) { errors.push(e.message); }
-    }
-    const kinds = [...new Set([...waiting.map(a => a.tool), ...tasks.map(() => 'start_task'), ...(ask ? ['workbench_decide'] : [])])];
-    reply = errors.length ? SAY[lang].fail + errors[0] : yn.answer === 'no' ? SAY[lang].no
-      : kinds.length === 1 && DONE[kinds[0]] ? DONE[kinds[0]][lang] : SAY[lang].done;
   } else if (instantOn() && !((waiting.length || tasks.length) && /^\W*(ja|jo|yes|yeah|nein|no|nö|nope)\b/i.test(heard)) &&
              (plan = planCommand(heard, loadWorld()))) {
     const r = await instantTurn(plan, heard, cid);
@@ -279,11 +308,11 @@ export async function linaTurn({ audio, type, prepared: prepId, conversationId, 
     cid = r.cid;
   } else {
     const onEvent = ev => { if (ev.type === 'tool') tools.push({ name: ev.name, status: ev.status, summary: ev.summary }); else if (ev.type === 'ui') ui.push({ action: ev.action, data: ev.data }); };
-    const r = await runAgent({ message: heard, conversationId: cid, trigger: 'voice', onEvent, extraSystem: voiceContext(context) + askContext(awaiting) + (acked ? ACKED : '') });
+    const r = await runAgent({ message: heard, conversationId: cid, trigger: 'voice', onEvent, extraSystem: voiceContext(context) + askContext(awaiting) + commandContext(awaiting) + (acked ? ACKED : '') });
     cid = r.conversationId;
     reply = r.answer;
     lang = guessLang(reply);
-    pending = [...db.all("SELECT id, summary FROM agent_actions WHERE run_id = ? AND status = 'pending' ORDER BY created_at", r.runId), ...taskWaits(r.runId)];
+    pending = [...db.all("SELECT id, summary FROM agent_actions WHERE run_id = ? AND status = 'pending' ORDER BY created_at", r.runId), ...taskWaits(r.runId), ...commandWaits(r.runId)];
   }
 
   const t2 = Date.now();
