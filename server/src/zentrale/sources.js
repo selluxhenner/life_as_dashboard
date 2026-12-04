@@ -56,7 +56,9 @@ export function fromWorkbench(control, registry, now = Date.now()) {
   }
 
   if (planApp) {
-    const o = control.orch || null;
+    // a computer whose orch fails is never the lead, so the error may only show on its machine
+    const failing = machines.find(m => m.orchError);
+    const o = control.orch && Object.keys(control.orch).length > 1 ? control.orch : failing ? { error: failing.orchError } : control.orch || null;
     const asking = items.some(i => i.scope === 'orch' && i.level === 'ask');
     const d = active.reduce((s, p) => s + (Number(p.done) || 0), 0), t = active.reduce((s, p) => s + (Number(p.total) || 0), 0);
     const line = o && o.error ? 'orch: ' + o.error : `${active.length} plans active, ${d} of ${t} tasks done` + (o && o.paused ? ', orch is paused' : '');
