@@ -66,6 +66,7 @@ export async function pullRegistry() {
   try { writeFileSync(FILE(), JSON.stringify(current)); } catch (e) { console.error('hub registry: save', e.message); }
   // a service that was up at the last check and isn't now: Lina takes a look and may propose a fix (agent/watch.js)
   import('../agent/watch.js').then(w => w.watchServices(prev.services, services)).catch(e => console.error('hub registry: watch', e.message));
+  import('../zentrale/sources.js').then(s => s.refreshLoopback()).catch(e => console.error('zentrale: loopback', e.message));
   const z = zentraleRegistry();
   return { pulled: !error, projects: projects.length, up: services.filter(s => s.status === 'up').length, error, zentrale: { rev: z.rev, error: z.error } };
 }
