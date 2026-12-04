@@ -5,17 +5,30 @@ const mem = new Map();
 globalThis.localStorage = { getItem: k => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, String(v)), removeItem: k => mem.delete(k) };
 globalThis.requestAnimationFrame = fn => setTimeout(fn, 0);
 
-let state, board, model, captures;
+let state, board, model, captures, remoteMod;
 beforeAll(async () => {
   ({ state } = await import('../src/core/store.js'));
   model = await import('../src/core/model.js');
   board = await import('../src/core/board.js');
   captures = await import('../src/features/capture/captures.js');
+  remoteMod = await import('../src/core/remote.js');
 });
+
+function setList(projects) {
+  remoteMod.invalidate('zentrale-projects');
+  if (projects) mem.set('agenticCache:zentrale-projects', JSON.stringify({ data: { rev: 'r1', projects, ventures: [] }, at: Date.now() }));
+}
+const LIST = [
+  { id: 'life-os', name: 'LIFE OS', venture: 'home', folder: 'life_as_dashboard' },
+  { id: 'nextup', name: 'nextup', venture: 'nextup', folder: 'nextup' },
+  { id: 'workbench', name: 'Workbench', venture: 'home', folder: 'workbench' },
+  { id: 'hermes', name: 'Hermes', venture: 'home', folder: 'hermes' }
+];
 beforeEach(() => {
   state.tasks = [];
   state.captures = [];
   state.board = { projects: [] };
+  setList(LIST);
 });
 
 describe('status', () => {
@@ -114,5 +127,43 @@ describe('archive', () => {
     expect(board.boardTasks().map(t => t.title).sort()).toEqual(['done today', 'still open']);
     // archived is hidden, not gone: it still syncs and still counts as done this week
     expect(model.liveTasks()).toHaveLength(4);
+  });
+});
+
+describe('LAG V1', () => {
+  it('LAG V1 B1: the board builds its projects from GET /api/zentrale/projects, keeps Private first, and takes only open_claw and bank_berlin from its own table', async () => {
+    setList([
+      { id: 'shop-app', name: 'Shop App', venture: 'alpha', folder: 'shop-app' },
+      { id: 'shop-site', name: 'Shop Site', venture: 'alpha', folder: 'shop_site' },
+      { id: 'desk-tool', name: 'Desk Tool', venture: 'beta', folder: null },
+      { id: 'next-app', name: 'Next App', venture: 'nextup', folder: 'next-app' },
+      { id: 'hermes', name: 'Hermes', venture: 'home', folder: 'hermes' },
+      { id: 'bank_berlin', name: 'Bank', venture: 'home', folder: 'bank_berlin' },
+      { id: 'private', name: 'Other', venture: 'home', folder: null }
+    ]);
+    const list = board.projects(), ids = list.map(p => p.id);
+    expect(list[0]).toEqual({ id: 'private', name: 'Private', kind: 'private' });
+    expect(ids.filter(i => i === 'private')).toHaveLength(1);
+    expect(ids).toEqual(['private', 'shop-app', 'shop-site', 'desk-tool', 'next-app', 'hermes', 'bank_berlin']);
+    const by = id => list.find(p => p.id === id);
+    expect(by('next-app').kind).toBe('next');
+    expect(by('shop-app')).toMatchObject({ kind: 'project', repo: 'shop-app' });
+    expect(by('hermes').repo).toBe('open_claw');
+    expect(by('bank_berlin').kind).toBe('private');
+    expect(board.projectForSession({ project: 'open_claw' })).toBe('hermes');
+    expect(board.projectForSession({ project: 'shop_site' })).toBe('shop-site');
+    expect(ids).not.toContain('life-os');
+    expect(ids).not.toContain('nextup');
+    board.addProject('Uni CODE');
+    model.addTask('x', 'med', { project: 'mystery' });
+    expect(board.projects().map(p => p.id).slice(-2)).toEqual(['uni-code', 'mystery']);
+    setList(null);
+    expect(board.projects().map(p => p.id)).toEqual(['private', 'uni-code', 'mystery']);
+    const only = [{ id: 'private', name: 'Private', kind: 'private' }];
+    expect(board.registryProjects(null)).toEqual(only);
+    expect(board.registryProjects([])).toEqual(only);
+    expect(board.registryProjects({ projects: 'x' })).toEqual(only);
+    const fs = await import('node:fs');
+    expect(fs.readFileSync(new URL('../src/core/board.js', import.meta.url), 'utf8')).not.toContain('HUB_PROJECTS');
   });
 });

@@ -6,6 +6,7 @@ import './styles/views.css';
 import './styles/lina.css';
 import './styles/features.css';
 import './styles/workbench.css';
+import './styles/ventures.css';
 import './styles/responsive.css';
 
 import { h, $ } from './core/dom.js';
@@ -46,6 +47,7 @@ import lab from './views/lab.js';
 import captures from './views/captures.js';
 import hub, { pendingApprovalCount } from './views/hub.js';
 import workbench, { workbenchNeeds } from './views/workbench.js';
+import ventures from './views/ventures.js';
 import { linaSetup, connectors } from './views/setup.js';
 import { unsorted, settleCaptures, takeCaptures } from './features/capture/captures.js';
 import { initNotifications } from './core/notifications.js';
@@ -69,6 +71,7 @@ const ROUTES = [
   // Lina opens from the corner menu, the mic in the top bar, Ctrl K or G .
   { id: 'assistant', label: 'Lina', icon: 'agent', view: assistant, key: 'G .', nav: false },
   { id: 'workbench', label: 'Workbench', short: 'Work', icon: 'bolt', view: workbench, key: 'G B' },
+  { id: 'ventures', label: 'Ventures', icon: 'plan', view: ventures, key: 'G V' },
   { id: 'hub', label: 'Hub', icon: 'server', view: hub, key: 'G U' },
   // Settings opens the corner menu; Lina setup and Connectors are reached from there (and with Ctrl K)
   { id: 'settings', label: 'Settings', icon: 'settings', view: settings, bottom: true, menu: true },
