@@ -1,8 +1,8 @@
 // Zentrale act and open: POST /zentrale/act and POST /zentrale/open. Each route checks the token itself
-// (requireAuth, never a use('*')): the router hangs before the api block and would lock out everything behind it.
-// The caller is always kevin; a caller field in the body is never read (D16). Docs: docs/zentrale.md.
+// (requireCaller, never a use('*')): the router hangs before the api block and would lock out everything behind it.
+// The caller comes from the token (kevin or hermes); a caller field in the body is never read (D16). Docs: docs/zentrale.md.
 import { Hono } from 'hono';
-import { requireAuth } from '../auth.js';
+import { requireCaller } from '../zentrale/grants.js';
 import { HttpError } from '../http.js';
 import { act, openView } from '../zentrale/act.js';
 
@@ -17,14 +17,14 @@ async function read(c) {
   } catch { return {}; }
 }
 
-zentraleAct.post('/zentrale/act', requireAuth, async c => {
+zentraleAct.post('/zentrale/act', requireCaller, async c => {
   const b = await read(c);
-  const r = await act({ caller: 'kevin', app: b.app, action: b.action, args: b.args, device: b.device });
+  const r = await act({ caller: c.get('caller'), app: b.app, action: b.action, args: b.args, device: b.device });
   return c.json(r, r.httpStatus);
 });
 
-zentraleAct.post('/zentrale/open', requireAuth, async c => {
+zentraleAct.post('/zentrale/open', requireCaller, async c => {
   const b = await read(c);
-  const r = await openView({ caller: 'kevin', app: b.app, view: b.view, device: b.device });
+  const r = await openView({ caller: c.get('caller'), app: b.app, view: b.view, device: b.device });
   return c.json(r, r.httpStatus);
 });
