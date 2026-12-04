@@ -1,12 +1,13 @@
 // Single-user auth: the master API_TOKEN pairs devices; each device gets its own revocable token.
 // A device's scope is 'full' (the apps), 'ops' (the agent box: may post ops reports and nothing else) or 'workbench'
-// (a computer's Workbench: only the link routes, /api/workbench-link/*).
+// (a computer's Workbench: only the link routes, /api/workbench-link/*) or 'link' (an app or a node: only the app
+// link routes, /api/link/*).
 import { config } from './config.js';
 import { db } from './db.js';
 import { sha256, safeEqual, randomToken, uid } from './lib/crypto.js';
 import { HttpError } from './http.js';
 
-export const SCOPES = ['full', 'ops', 'workbench'];
+export const SCOPES = ['full', 'ops', 'workbench', 'link'];
 
 export function resolveToken(token) {
   if (!token) return null;
@@ -37,11 +38,15 @@ export async function requireOps(c, next) {
   await next();
 }
 
-/* For routes both sides use (approvals): an app or ops token; the handler checks which. Never a Workbench's. */
+/* For routes both sides use (approvals): an app or ops token; the handler checks which. Never a Workbench's, never a link's. */
 export async function requireDevice(c, next) {
   const user = bearer(c);
   if (!user) throw new HttpError(401, 'Unauthorized');
-  if (user.scope === 'workbench') throw new HttpError(403, 'This token may only use the Workbench link');
+  if (user.scope !== 'full' && user.scope !== 'ops') {
+    if (user.scope === 'workbench') throw new HttpError(403, 'This token may only use the Workbench link');
+    if (user.scope === 'link') throw new HttpError(403, 'This token may only use the app link');
+    throw new HttpError(403, 'This token may not use this route');
+  }
   c.set('user', user);
   await next();
 }
@@ -51,6 +56,15 @@ export async function requireWorkbench(c, next) {
   const user = bearer(c);
   if (!user) throw new HttpError(401, 'Unauthorized');
   if (user.scope !== 'workbench') throw new HttpError(403, 'Use a Workbench token');
+  c.set('user', user);
+  await next();
+}
+
+/* An app or a node that posts its picture; the router in server/src/routes/link.js builds this in. */
+export async function requireLink(c, next) {
+  const user = bearer(c);
+  if (!user) throw new HttpError(401, 'Unauthorized');
+  if (user.scope !== 'link') throw new HttpError(403, 'Use a link token');
   c.set('user', user);
   await next();
 }

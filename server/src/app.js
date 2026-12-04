@@ -24,6 +24,7 @@ import { workbench } from './routes/workbench.js';
 import { workbenchLink, workbenchControl } from './routes/workbench-link.js';
 import { link, links } from './routes/link.js';
 import { zentrale } from './routes/zentrale.js';
+import { zentraleAct } from './routes/zentrale-act.js';
 
 export const app = new Hono();
 
@@ -93,6 +94,8 @@ app.route('/api', workbenchLink);
 /* Zentrale link: apps and nodes report here with a link token. The router checks the token itself
    (requireLink arrives with LAG-A1 and is built into the router in LAG-L1, not here). */
 app.route('/api', link);
+/* Zentrale act and open: Kevin's apps and Hermes trigger declared actions here; the router checks its token itself. */
+app.route('/api', zentraleAct);
 
 /* ---------- everything else needs a device token ---------- */
 const api = new Hono();
