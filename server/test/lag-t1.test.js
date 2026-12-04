@@ -117,7 +117,6 @@ test('LAG T1 B2: "Wie ist die Lage?" is answered without a model call, with one 
   assert.equal(plan.expect, expected);
   for (const w of ['Alpha', 'Home', 'Solo']) assert.ok(plan.done.includes(w), w);
   assert.ok(plan.done.indexOf('Alpha') < plan.done.indexOf('Home'));
-  assert.ok(plan.done.lastIndexOf('Solo') > plan.done.indexOf('Noch ohne Quelle') || true);
   for (const q of ['Hey Lina, wie ist die Lage heute?', 'Lagebericht']) assert.equal(templates.planCommand(q, world, at).lang, 'de', q);
   for (const q of ["What's the situation?", 'How are my ventures doing?']) {
     const p = templates.planCommand(q, world, at);
