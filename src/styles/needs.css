@@ -1,0 +1,15 @@
+/* Needs you: one column of items with their buttons. Only tokens, no colour of its own. */
+.nds-items { display: grid; gap: var(--s-3); }
+.nds-item { display: grid; gap: var(--s-2); padding: var(--s-4); border: 1px solid var(--seam); border-radius: var(--r-md); }
+.nds-head { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; }
+.nds-item h3 { margin: 0; font-size: var(--fs-md); font-weight: 500; line-height: 1.35; overflow-wrap: anywhere; }
+.nds-detail { margin: 0; color: var(--ink-2); font-size: var(--fs-sm); line-height: var(--lh-body); max-width: 75ch; overflow-wrap: anywhere; }
+.nds-expires { margin: 0; color: var(--ink-3); font-size: var(--fs-xs); }
+.nds-error { margin: 0; color: var(--flare); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.nds-options { display: flex; flex-wrap: wrap; gap: var(--s-2); align-items: center; margin-top: var(--s-1); }
+.nds-item .field { width: 100%; max-width: 480px; }
+
+@media (max-width: 860px) {
+  .nds-item .field { max-width: none; }
+  .nds-options .btn, .nds-item > .btn { flex: 1 1 auto; min-height: 44px; }
+}
