@@ -15,13 +15,14 @@ export function warmLina() {
  * voiceTurn(audio: Blob | Uint8Array, {type, conversationId, awaiting, wake, context})
  * -> {heard, reply, lang, conversationId, awaiting:[{id, summary}], tools, listen, audio (base64 mp3 | null), falseWake?}
  */
-export async function voiceTurn(audio, { type = audio.type || 'audio/webm', conversationId = null, awaiting = '', wake = false, context = null, prepared = null, cut = false } = {}) {
+export async function voiceTurn(audio, { type = audio.type || 'audio/webm', conversationId = null, awaiting = '', wake = false, context = null, prepared = null, cut = false, computer = null } = {}) {
   const cfg = apiConfig();
   if (!cfg) throw new Error('Pair this device in Settings to talk to Lina.');
   const q = new URLSearchParams({ wake: wake ? '1' : '0' });
   if (conversationId) q.set('conversationId', conversationId);
   if (awaiting) q.set('awaiting', awaiting);
   if (context) q.set('context', context);
+  if (computer) q.set('computer', computer);                    // which computer this is (push-to-talk)
   if (cut) q.set('cut', '1');                                   // he talked over her last answer
   // prepared: what he said was sent when he paused (prepareTurn), so only the id goes up; unknown to the server → the audio
   const send = id => fetch(base(cfg) + '/api/voice/turn?' + q + (id ? '&prepared=' + encodeURIComponent(id) : ''), {

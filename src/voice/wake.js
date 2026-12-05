@@ -10,6 +10,7 @@ import { runSync } from '../core/sync.js';
 import { speak, stopSpeaking } from './tts.js';
 import { talk, setTalk, onTalkCancel } from './talk.js';
 import { voiceTurn, warmLina } from './turn.js';
+import { initPttMain } from './ptt.js';
 
 export const desktopWake = { available: platform.isTauri, status: 'off', error: '' };
 let send = () => {};
@@ -66,6 +67,7 @@ async function turn(b64, viaWake) {
 export async function initDesktopWake() {
   if (!platform.isTauri) return;
   const [{ listen }, { invoke }] = await Promise.all([import('@tauri-apps/api/event'), import('@tauri-apps/api/core')]);
+  initPttMain();
   send = cmd => invoke('lina_send', { cmd }).catch(() => {});
   onTalkCancel(() => { stopSpeaking(); awaiting = ''; send('resume'); });
   listen('lina://wake', () => {

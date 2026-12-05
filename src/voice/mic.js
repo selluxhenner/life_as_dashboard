@@ -112,6 +112,28 @@ export function record(mic, { waitMs = 8000, maxMs = 180000, onPause, onResume, 
   });
 }
 
+/**
+ * Push-to-talk: records every frame from now until stop() (the key is let go), up to maxMs. stop() hands back the WAV
+ * (16 kHz, like record) or null when there is less than MIN_HOLD_AUDIO_MS of audio. Frames after maxMs are ignored.
+ */
+export const MIN_HOLD_AUDIO_MS = 300;
+export function holdRecord(mic, { maxMs = 60000 } = {}) {
+  const parts = [];
+  let n = 0;
+  mic.sink = (f32, rate) => {
+    if ((n * 1000) / RATE >= maxMs) return;
+    const s = downsample(f32, rate);
+    parts.push(s); n += s.length;
+    level.mic = level.mic * 0.6 + toLevel(rmsOf(s)) * 0.4;
+  };
+  return {
+    stop() {
+      mic.sink = null;
+      return (n * 1000) / RATE >= MIN_HOLD_AUDIO_MS ? wav(parts, n) : null;
+    }
+  };
+}
+
 /* Barge-in: while Lina speaks the microphone stays open and listens for Kevin. Her own voice is mostly removed by the
    browser's echo cancellation; what is left is quieter than him, so the bar is higher than for a normal turn and his
    voice has to last BARGE_MS. Keeps the last PREROLL_MS of audio, which the next turn starts with.

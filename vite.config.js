@@ -1,4 +1,8 @@
 import { defineConfig } from 'vite';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('.', import.meta.url));
 
 export default defineConfig({
   base: './',
@@ -12,7 +16,8 @@ export default defineConfig({
     outDir: 'www',
     emptyOutDir: true,
     target: 'es2022',
-    chunkSizeWarningLimit: 900
+    chunkSizeWarningLimit: 900,
+    rollupOptions: { input: { main: resolve(root, 'index.html'), ptt: resolve(root, 'ptt.html') } }
   },
   test: {
     environment: 'node',
