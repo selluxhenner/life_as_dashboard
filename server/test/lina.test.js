@@ -533,7 +533,7 @@ test('streamed turn: the first sentence comes alone and voiced, the rest follows
     { type: 'tool_use', id: 'tu_s1', name: 'create_todo', input: { title: 'Oat milk', due: tomorrow } }
   ]);
   const ev = await streamTurn('Hey Lina, add oat milk for tomorrow', '?wake=1');
-  assert.deepEqual(ev.map(e => e.type), ['heard', 'say', 'tool', 'say', 'done']);
+  assert.deepEqual(ev.map(e => e.type), ['heard', 'say', 'say', 'tool', 'done']);   // all she wrote is said before the tools run
   assert.equal(ev[0].heard, 'add oat milk for tomorrow');
   const says = ev.filter(e => e.type === 'say');
   assert.deepEqual(says.map(s => [s.seq, s.text, s.lang]), [[0, 'Added “Oat milk” for tomorrow.', 'en'], [1, 'And I put the dentist at three, as you said earlier today.', 'en']]);
@@ -558,6 +558,13 @@ test('streamed turn: a slow lookup gets a short filler first, unless fillers are
   assert.equal(says[0].lang, 'de');
   assert.equal(says[1].text, 'Morgen hast du um neun das Training.');
   assert.equal(ev.at(-1).reply, 'Morgen hast du um neun das Training.');  // the filler is not part of her answer
+
+  // a line before a lookup is said before it, and then no filler: she is already talking
+  script.push(() => [{ type: 'text', text: 'Ich schau in deine Mails.' }, { type: 'tool_use', id: 'tu_f1', name: 'list_todos', input: {} }]);
+  script.push(() => new Promise(r => setTimeout(() => r([{ type: 'text', text: 'Nichts Neues von Anna.' }]), FILLER_MS + 250)));
+  ev = await streamTurn('Hey Lina, hat Anna geschrieben');
+  assert.deepEqual(ev.filter(e => e.type !== 'heard' && e.type !== 'done').map(e => e.type === 'say' ? e.text : e.type),
+    ['Ich schau in deine Mails.', 'tool', 'Nichts Neues von Anna.']);
 
   setSetting('lina', { people: [], quick: true, instant: false, fillers: false });
   script.push(slow);

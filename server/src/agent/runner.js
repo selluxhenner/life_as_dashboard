@@ -196,6 +196,8 @@ export async function runAgent({ message, conversationId, trigger = 'chat', allo
       if (msg.stop_reason === 'refusal') { onEvent?.({ type: 'text', text: '\n[The model declined this request.]' }); break; }
       const uses = msg.content.filter(b => b.type === 'tool_use');
       if (msg.stop_reason !== 'tool_use' || !uses.length) break;
+      // what it said before the tools ends here: a voice can say it now, while they run
+      if (finalText && !finalText.endsWith('\n')) { finalText += '\n'; onEvent?.({ type: 'text', text: '\n' }); }
       const results = [], outcomes = [];
       for (const u of uses) {
         const r = await runTool(u.name, u.input, ctx);
@@ -204,7 +206,6 @@ export async function runAgent({ message, conversationId, trigger = 'chat', allo
       }
       messages.push({ role: 'user', content: results }); saveMsg(cid, 'user', results);
       if (quick && settled(uses, outcomes, lastText)) break;  // said and done: no second call just to confirm
-      if (finalText && !finalText.endsWith('\n')) { finalText += '\n'; onEvent?.({ type: 'text', text: '\n' }); }
     }
     db.run('UPDATE agent_runs SET finished_at = ?, status = ?, summary = ? WHERE id = ?', Date.now(), 'done', finalText.slice(0, 200), runId);
   } catch (e) {

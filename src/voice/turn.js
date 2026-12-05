@@ -84,14 +84,16 @@ export async function voiceTurnStream(audio, opts = {}, { onHeard, onSay, onTool
     if (res.body && res.body.getReader) {
       const reader = res.body.getReader(), dec = new TextDecoder();
       let buf = '';
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        let nl;
-        while ((nl = buf.indexOf('\n')) >= 0) { take(buf.slice(0, nl)); buf = buf.slice(nl + 1); }
-      }
-      take(buf + dec.decode());
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let nl;
+          while ((nl = buf.indexOf('\n')) >= 0) { take(buf.slice(0, nl)); buf = buf.slice(nl + 1); }
+        }
+        take(buf + dec.decode());
+      } catch (e) { reader.cancel().catch(() => {}); throw e; }   // an error line: no need to keep the connection
     } else (await res.text()).split('\n').forEach(take);
   } catch (e) {
     throw e instanceof Error && e.message && !/network|fetch|aborted/i.test(e.message) ? e : new Error('Lina couldn’t reach your server.');

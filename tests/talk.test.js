@@ -14,6 +14,7 @@ vi.mock('../src/voice/ui-actions.js', () => ({ runUiActions: () => {} }));
 vi.mock('../src/views/assistant.js', () => ({ chatConversationId: () => 'conv_1', logVoiceExchange: () => {}, sendToAgent: async () => '' }));
 vi.mock('../src/voice/tts.js', () => ({
   stopSpeaking: () => { h.stopped++; },
+  speakingWhat: () => 'talk',
   speak: (text, onEnd) => { h.spoken.push(text); if (h.onSpeak && h.onSpeak(text) === 'hold') return; setTimeout(() => onEnd(), 1); }
 }));
 vi.mock('../src/voice/mic.js', () => ({
@@ -89,7 +90,7 @@ describe('Lina talks while she writes', () => {
     expect(h.prerolls[1]).toBeTruthy();                                   // his first words start the next turn
     expect(sent[0].cut).toBe(false);
     expect(sent[1].cut).toBe(true);
-    expect(sent[1].awaiting).toBe('act_9');                               // what the cut-off answer asked is still known
+    expect(sent[1].awaiting).toBe('');                                    // she never got to ask: a "yes" now approves nothing
   });
 
   it('a cut-in without words (a cough) lets her go on where she was', async () => {
@@ -109,5 +110,66 @@ describe('Lina talks while she writes', () => {
     await talkUntilIdle();
     expect(h.spoken).toEqual(['Tomorrow you have three meetings.', 'Tomorrow you have three meetings.', 'The first is at nine with Anna.']);
     expect(h.turns.length).toBe(0);                                       // nothing extra went to the server
+  });
+
+  it('a question she said in full stays open when he talks over what follows it', async () => {
+    h.onSpeak = text => {
+      if (text !== 'Then it goes out at once.') return;
+      setTimeout(() => h.barge({ chunks: [new Int16Array(10)], floor: 300 }), 3);
+      return 'hold';
+    };
+    h.records = [wav, () => { h.liveText = 'ja'; return wav(); }];
+    const sent = [];
+    h.turns = [
+      async (opts, cb) => {
+        cb.onSay(piece(0, 'Shall I send Max the invite?'));
+        cb.onSay(piece(1, 'Then it goes out at once.'));
+        await tick(20);
+        return { heard: 'invite Max', reply: 'x', awaiting: [{ id: 'act_7' }], tools: [] };
+      },
+      async opts => { sent.push(opts); return { heard: 'ja', reply: '', awaiting: [], tools: [] }; }
+    ];
+    await talkUntilIdle();
+    expect(sent[0].awaiting).toBe('act_7');
+    expect(sent[0].cut).toBe(true);
+  });
+
+  it('he can talk during a lookup between two sentences: she listens at once, not after the lookup', async () => {
+    let lookupOver = false;
+    h.records = [wav, () => { expect(lookupOver).toBe(false); h.liveText = 'stop, something else'; return wav(); }];
+    h.turns = [
+      async (opts, cb) => {
+        cb.onSay(piece(0, 'Let me look at your mails.'));
+        await tick(20);
+        h.barge({ chunks: [new Int16Array(10)], floor: 300 });             // during the lookup, nothing is playing
+        await tick(60);
+        lookupOver = true;
+        cb.onSay(piece(1, 'Anna wrote twice.'));
+        return { heard: 'mails', reply: 'x', awaiting: [], tools: [] };
+      },
+      async opts => { expect(opts.cut).toBe(true); return { heard: 'stop, something else', reply: '', awaiting: [], tools: [] }; }
+    ];
+    await talkUntilIdle();
+    expect(h.spoken).toEqual(['Let me look at your mails.']);
+    expect(h.turns.length).toBe(0);
+  });
+
+  it('after a cough she also says what was still being written when he cut in', async () => {
+    let first = true;
+    h.onSpeak = text => {
+      if (!(first && text === 'Tomorrow you have three meetings.')) return;
+      first = false;
+      setTimeout(() => h.barge({ chunks: [new Int16Array(10)], floor: 300 }), 3);
+      return 'hold';
+    };
+    h.records = [wav, wav];
+    h.turns = [async (opts, cb) => {
+      cb.onSay(piece(0, 'Tomorrow you have three meetings.'));
+      await tick(40);                                                     // the rest comes after the cough
+      cb.onSay(piece(1, 'The first is at nine with Anna.'));
+      return { heard: 'what do I have tomorrow', reply: 'x', awaiting: [], tools: [] };
+    }];
+    await talkUntilIdle();
+    expect(h.spoken).toEqual(['Tomorrow you have three meetings.', 'Tomorrow you have three meetings.', 'The first is at nine with Anna.']);
   });
 });

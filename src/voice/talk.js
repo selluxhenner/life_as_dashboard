@@ -10,7 +10,7 @@ import { notify } from '../core/store.js';
 import { apiConfig } from '../core/api.js';
 import { toast, tick } from '../core/fx.js';
 import { runSync } from '../core/sync.js';
-import { speak, stopSpeaking } from './tts.js';
+import { speak, stopSpeaking, speakingWhat } from './tts.js';
 import { canRecord } from './stt.js';
 import { openMic, record, watchBarge } from './mic.js';
 import { voiceTurnStream, prepareTurn, prepareText, preparedFinished, preparedVoice, warmLina } from './turn.js';
@@ -138,14 +138,20 @@ function say(text, lang, audio) {
 
 /* Her answer as it comes in: pieces with their voice ({text, lang, audio}), played one after the other. One barge-in
    watch for the whole answer, armed when her voice starts (it learns her echo from her first syllable), so there is
-   no blind moment between sentences. His voice or a tap ends it; what she had not said yet is kept in `left`. */
+   no blind moment between sentences (or during a lookup between two of them). His voice or a tap ends it; what she
+   had not said yet is kept in `left`, and pieces that still come in follow it, or go to `forward` (the answer that
+   picks up where she was, when his cut-in was only a cough). asked: she said a question in full, so he heard it. */
 function answer(my) {
   const queue = [], c0 = cuts;
   let wake = null, ended = false, current = null, unwatch = null;
   const kick = () => { const w = wake; wake = null; w?.(); };
   const a = {
-    said: [], left: [], cut: false, heard: true,
-    add(piece) { if (piece && piece.text) { (a.cut ? a.left : queue).push(piece); kick(); } },
+    said: [], left: [], cut: false, heard: true, forward: null,
+    get asked() { return a.said.some(t => /\?["”’)]*$/.test(t)); },
+    add(piece) {
+      if (!piece || !piece.text) return;
+      if (!a.cut) { queue.push(piece); kick(); } else if (a.forward) a.forward.add(piece); else a.left.push(piece);
+    },
     end() { ended = true; kick(); },
     async play() {
       try {
@@ -160,13 +166,18 @@ function answer(my) {
           if (!unwatch && mic && bargeOn()) unwatch = watchBarge(mic, pre => {
             barged = pre; a.cut = true; a.left = [current, ...queue.splice(0)].filter(Boolean);
             tick('open'); stopSpeaking(); endSpeech && endSpeech();
+            kick();                                                   // also when he talks during a lookup: listen now
           });
           set({ state: 'speaking', reply: [...a.said, current.text].join(' ') });
           const piece = current;
           const ok = await new Promise(done => {
-            endSpeech = () => { endSpeech = null; done(true); };
+            let watch = null;
+            const over = v => { clearInterval(watch); endSpeech = null; done(v); };
+            endSpeech = () => over(true);
             speak(piece.text, () => endSpeech && endSpeech(), { what: 'talk', lang: piece.lang, audioData: piece.audio || undefined,
-              onBlocked: () => { endSpeech = null; done(false); } });
+              onBlocked: () => over(false) });
+            // something else took the voice (a Listen button): her piece is over, never wait for it forever
+            watch = setInterval(() => { if (speakingWhat() !== 'talk' && endSpeech) endSpeech(); }, 250);
           });
           if (!ok) { a.heard = false; break; }
           if (!a.cut) a.said.push(piece.text);
@@ -209,7 +220,12 @@ async function converse(context, { followUp = false } = {}) {
     live = l; early.forEach(a => l.send(a)); early = null;
   });
   let last = {};                                                  // shown after the conversation ends
-  let left = [], prevDone = null;                                 // what she had not said when he cut in; that turn's result
+  let cutOff = null, prevDone = null;                             // the answer he cut into, and when its turn is saved
+  // What she asks yes/no about counts only once he heard the question: the answer he cut off before it doesn't.
+  const settle = (handled, a) => handled.then(r => {
+    if (my === run && r) awaiting = { ids: a.asked || !a.cut ? (r.awaiting || []).map(x => x.id).join(',') : '', at: Date.now() };
+    return r;
+  }, () => null);
   try {
     for (let turn = 0; turn < MAX_TURNS && my === run; turn++) {
       tick('open');
@@ -253,16 +269,20 @@ async function converse(context, { followUp = false } = {}) {
       if (my !== run) return;
       if (!wav) { if (!turn && !followUp) toast('Didn’t catch that. Tap and try again.', 'amber'); break; }
       // he cut in, but it was only noise (a cough, a door): no words came, so she goes on where she was
-      if (preroll && left.length && live && live.ok && !live.text().trim() && !(await live.commit()).trim()) {
+      if (preroll && cutOff && live && live.ok && !live.text().trim() && !(await live.commit()).trim()) {
         if (my !== run) return;
         const a = answer(my);
-        left.forEach(piece => a.add(piece)); left = []; a.end();
+        cutOff.a.left.splice(0).forEach(piece => a.add(piece));
+        cutOff.a.forward = a;                                     // what the turn still sends goes on in this answer
+        cutOff.handled.catch(() => {}).finally(() => a.end());
+        const { handled } = cutOff;
         await a.play();
         if (my !== run) return;
-        if (a.cut) left = a.left;
+        cutOff = a.cut ? { a, handled } : null;
+        if (!a.cut) await settle(handled, a);
         continue;
       }
-      left = [];
+      cutOff = null;
       if (prevDone) { await prevDone; prevDone = null; if (my !== run) return; }   // the answer he talked over is saved first
       set({ state: 'thinking', tools: [] });
       const opts = { type: 'audio/wav', conversationId: chatConversationId(), context, awaiting: Date.now() - awaiting.at < 10 * 60000 ? awaiting.ids : '', cut: !!preroll };
@@ -283,20 +303,24 @@ async function converse(context, { followUp = false } = {}) {
         if (r.tools && r.tools.length) set({ tools: r.tools.map(t => t.name) });
         if (r.ui && r.ui.length) runUiActions(r.ui, { explain: !r.reply });   // she opens a page or sorts captures; with no answer of her own she explains the page
         if (r.tools && r.tools.length) runSync();                    // what she changed shows up right away
-        awaiting = { ids: (r.awaiting || []).map(x => x.id).join(','), at: Date.now() };
         return r;
       });
       handled.catch(() => {}).finally(() => a.end());
       await playing;
       if (my !== run) return;
-      // he talks over her: listen to him right away; the rest of this turn (what she changed, what she asks) lands meanwhile
-      if (a.cut) { left = a.left; prevDone = handled.catch(() => null); continue; }
+      // he talks over her: listen to him right away; the rest of this turn (what she changed) lands meanwhile
+      if (a.cut) { cutOff = { a, handled }; prevDone = settle(handled, a); continue; }
       let r;
       try { r = await handled; }
       catch (e) { if (my === run) toast(e.message, 'flare'); break; }
       if (my !== run) return;
+      await settle(handled, a);
       if (r.end) break;                                         // a closing "thanks" (the server decides): back to rest, nothing said
-      if (!r.heard) { if (!turn && !followUp) toast('Didn’t catch that. Tap and try again.', 'amber'); break; }
+      if (!r.heard) {
+        if (preroll) continue;                                  // his cut-in had no words after all: keep listening
+        if (!turn && !followUp) toast('Didn’t catch that. Tap and try again.', 'amber');
+        break;
+      }
       if (!r.reply) { set({ heard: r.heard }); continue; }
       last = { heard: r.heard, reply: a.said.join(' ') || r.reply };
       set(last);
