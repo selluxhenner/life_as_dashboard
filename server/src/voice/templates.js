@@ -10,6 +10,7 @@ import { lageBrief } from '../zentrale/lage.js';
 import { sayLage } from '../zentrale/say.js';
 import { zentraleRegistry, labelOf } from '../zentrale/registry.js';
 import { mayOpen } from '../zentrale/grants.js';
+import { resolveLayout } from '../zentrale/layout.js';
 import { waitingList } from '../zentrale/waiting.js';
 import { deviceIn, whereName, targetFor, currentSpeaker } from '../zentrale/speaker.js';
 
@@ -401,6 +402,105 @@ function planOpen(text, world) {
   return { lang, kind: 'open_view', calls: [{ name: 'open_view', input }], expect, after };
 }
 
+/* ---------- "open <venture> for work": a work layout as a row of open_view calls (plan VEN, D16) ---------- */
+
+const LAYOUT_DE = /^(?:öffne|öffnen|öffnest|starte)\s+(.+?)\s+zum\s+arbeiten$/u;
+const LAYOUT_EN = /^(?:open|start|set\s+up)\s+(.+?)\s+for\s+work$/u;
+const norm = s => String(s == null ? '' : s).toLowerCase().normalize('NFC').split(/[^\p{L}\p{N}]+/u).filter(Boolean).join(' ');
+const LAYOUT_SHOWN = 5;
+
+/* Names and labels from the registry are data: they are compared with `norm` and read out, never built into a pattern (D5).
+   Returns Plan | null (the model asks) | undefined (not mine). */
+function planLayout(text, world) {
+  if (!world || !Array.isArray(world.ventures) || !world.ventures.length) return undefined;
+  const at = deviceIn(text, world.devices);
+  const t = at.rest.toLowerCase().normalize('NFC');
+  const de = LAYOUT_DE.exec(t), en = de ? null : LAYOUT_EN.exec(t);
+  const m = de || en;
+  if (!m) return undefined;
+  const lang = de ? 'de' : 'en';
+  let device = at.device, said = at.said;
+  let group = m[1];
+  if (!said) {
+    const g = deviceIn(group, world.devices);
+    if (g.said) { device = g.device; said = g.said; group = g.rest; }
+  }
+  if (said && !device) return null;
+  const words = group.split(/\s+/).filter(Boolean);
+  while (words.length && LEAD_WORDS.has(words[0])) words.shift();
+  const g = norm(words.join(' '));
+  if (!g) return null;
+
+  const ventures = world.ventures.filter(v => v && typeof v.id === 'string');
+  const layoutsOf = v => (Array.isArray(v.layouts) ? v.layouts.filter(l => l && typeof l.id === 'string') : []);
+  let venture = null, layout = null;
+  const a = ventures.filter(v => norm(v.name) === g || norm(v.id) === g);
+  if (a.length) {
+    if (a.length > 1) return null;
+    venture = a[0]; layout = layoutsOf(venture)[0] || null;
+  } else {
+    const b = [];
+    for (const v of ventures) for (const l of layoutsOf(v)) {
+      if ([v.name, v.id].some(n => norm(n) + ' ' + norm(l.label || l.id) === g)) b.push({ v, l });
+    }
+    if (b.length) {
+      if (b.length > 1) return null;
+      venture = b[0].v; layout = b[0].l;
+    } else {
+      const apps = (Array.isArray(world.apps) ? world.apps : []).filter(x => x && (norm(x.label) === g || norm(x.id) === g));
+      const hits = new Set();
+      for (const x of apps) {
+        const owners = ventures.filter(v => Array.isArray(v.projects) && v.projects.includes(x.id));
+        if (owners.length === 1) hits.add(owners[0]);
+      }
+      if (hits.size !== 1) return null;
+      venture = [...hits][0]; layout = layoutsOf(venture)[0] || null;
+    }
+  }
+  const vname = String(venture.name || venture.id);
+  if (!layout) {
+    return { lang, kind: 'layout', calls: [], reply: de ? `${vname} hat noch keine Arbeitslage.` : `${vname} has no work layout yet.` };
+  }
+
+  const devices = Array.isArray(world.devices) ? world.devices : [];
+  const target = device || ((devices.find(d => d && d.name === world.speaker && d.status === 'active') || {}).name || null);
+  const res = resolveLayout({ caller: 'lina', venture: venture.id, layout: layout.id, device: target });
+  if (!res.ok) return null;
+  const where = target ? whereName(target, lang, devices) : null;
+  const at_ = where ? (de ? ` auf ${where}` : ` on ${where}`) : '';
+  const L = res.layout.label, V = res.venture.name;
+  const missed = labels => {
+    const shown = labels.slice(0, LAYOUT_SHOWN);
+    if (!shown.length) return '';
+    return (de ? ' Nicht dabei: ' : ' Skipped: ') + sayList(shown, lang) + '.';
+  };
+  const skippedLabels = res.skipped.map(x => x.label);
+  if (!res.open.length) {
+    return { lang, kind: 'layout', calls: [],
+      reply: (de ? `Von ${L} lässt sich${at_} nichts öffnen.` : `Nothing of ${L} opens${at_}.`) + missed(skippedLabels) };
+  }
+  const calls = res.open.map(o => ({ name: 'open_view', input: { app: o.app, view: o.view, ...(o.device ? { device: o.device } : {}) } }));
+  const expect = (de ? `Ich öffne ${L} für ${V}${at_}.` : `Opening ${L} for ${V}${at_}.`) + missed(skippedLabels);
+  const after = results => {
+    const list = Array.isArray(results) ? results : [];
+    const rs = res.open.map((_, i) => (list[i] && list[i].result) || null);
+    const sent = rs.filter(r => r && r.status === 'sent');
+    let say;
+    if (sent.length === res.open.length) say = expect;
+    else {
+      const refused = res.open.filter((_, i) => !(rs[i] && rs[i].status === 'sent')).map(o => o.label);
+      say = (de ? `Ich öffne ${sent.length} von ${res.open.length} aus ${L}${at_}.` : `Opening ${sent.length} of ${res.open.length} from ${L}${at_}.`)
+        + missed([...skippedLabels, ...refused]);
+    }
+    if (target && sent.some(r => r.online === false)) {
+      const w = whereName(target, lang, devices).replace(/^dem /, 'der ');
+      say += ' ' + (de ? `${cap(w)} ist aus; es öffnet sich, wenn er in 10 Minuten wieder da ist.` : `${cap(w)} is off; it opens if it is back within 10 minutes.`);
+    }
+    return say;
+  };
+  return { lang, kind: 'layout', calls, expect, after };
+}
+
 const WAIT_DE = [full('zeig(?:e)?(?:\\s+mir)?\\s+was\\s+wartet'), full('was\\s+wartet(?:\\s+auf\\s+mich)?'), full('was\\s+muss\\s+ich\\s+entscheiden'),
   full('zeig(?:e)?(?:\\s+mir)?\\s+needs\\s+you'), full('öffne\\s+needs\\s+you')];
 const WAIT_EN = [full('(?:show\\s+me\\s+)?what(?:\'s|\\s+is)\\s+waiting(?:\\s+for\\s+me)?'), full('what\\s+needs\\s+me'),
@@ -456,6 +556,8 @@ export function planCommand(heard, world, now = new Date()) {
         try { return sayLage(lageBrief(Date.now()), lageLang, now.getTime()); } catch (e) { console.error('templates: lage', e.message); return say; }
       } };
   }
+  const layout = planLayout(text, world);
+  if (layout !== undefined) return layout;
   const open = planOpen(text, world);
   if (open !== undefined) return open;
   const waiting = planWaiting(text, world);
@@ -482,7 +584,7 @@ export function loadWorld(now = new Date()) {
   });
   let lage = null;
   try { lage = lageBrief(now.getTime()); } catch (e) { console.error('templates: lage', e.message); }
-  let views = [], devices = [];
+  let views = [], devices = [], ventures = [], apps = [];
   try {
     const reg = zentraleRegistry();
     devices = Array.isArray(reg.devices) ? reg.devices : [];
@@ -496,8 +598,13 @@ export function loadWorld(now = new Date()) {
       }
     }
   } catch (e) { console.error('templates: registry', e.message); views = []; devices = []; }
+  try {
+    const reg = zentraleRegistry();
+    ventures = Array.isArray(reg.ventures) ? reg.ventures : [];
+    apps = (Array.isArray(reg.apps) ? reg.apps : []).filter(a => a && a.id).map(a => ({ id: a.id, label: labelOf(a) }));
+  } catch (e) { console.error('templates: ventures', e.message); ventures = []; apps = []; }
   return {
-    todos, events, lage, views, devices, speaker: currentSpeaker(),
+    todos, events, lage, views, devices, ventures, apps, speaker: currentSpeaker(),
     // read only when a sentence asks for it
     get waiting() { try { return waitingList(now.getTime()); } catch (e) { console.error('templates: waiting', e.message); return null; } }
   };
