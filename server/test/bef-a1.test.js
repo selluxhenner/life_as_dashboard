@@ -481,3 +481,43 @@ test('BEF A1 B3: a hand-over to Hermes happens once, only under the contract it 
   void s1;
   assert.deepEqual(fetched, []);
 });
+
+test('BEF A1 B2: two parallel Hermes calls at 49 open commands cannot both pass the cap', async () => {
+  fresh();
+  await link('Box Two', 'box-two');
+  const open = () => db.get("SELECT COUNT(*) AS n FROM commands WHERE status IN ('waiting', 'ready', 'sent')").n;
+  for (let i = 0; i < 49; i++) cmds.createCommand({ app: 'desk-tool', kind: 'action', name: 'ping', rev: 'beftest00001', by: 'kevin', risk: 'read', target: 'node', device: 'box-two', status: 'ready' });
+  const res = await Promise.all([act({ app: 'loop-app', action: 'status' }), act({ app: 'loop-app', action: 'status' })]);
+  assert.deepEqual(res.map(r => r.status).sort(), ['refused', 'sent']);
+  const no = res.find(r => r.status === 'refused');
+  assert.deepEqual([no.httpStatus, no.reason, no.command, no.task], [429, 'too many open commands', null, null]);
+  assert.equal(open(), 50);
+  assert.equal(db.all('SELECT * FROM agent_tasks').length, 1);
+  // the reservation is given back: after one command ends, the next call passes again
+  db.run("UPDATE commands SET status = 'done' WHERE id = ?", res.find(r => r.status === 'sent').command);
+  assert.equal((await act({ app: 'loop-app', action: 'status' })).status, 'sent');
+  assert.deepEqual(fetched, []);
+});
+
+test('BEF A1 B3: a write verb whose task row fails leaves no open approval of Hermes behind, on act and on dispatch', async () => {
+  const live = () => db.all("SELECT * FROM approvals WHERE status = 'pending'").length;
+  const trap = () => db.exec("CREATE TRIGGER bef_a1_trap_orphan BEFORE INSERT ON agent_tasks BEGIN SELECT RAISE(ABORT, 'boom'); END");
+  const untrap = () => db.exec('DROP TRIGGER IF EXISTS bef_a1_trap_orphan');
+  // act: Hermes' own approval is open (internal restart), the task row fails
+  fresh();
+  copy(x => { x.apps.find(a => a.id === 'loop-app').actions.find(a => a.id === 'restart').risk = 'internal'; });
+  trap();
+  try {
+    const r = await act({ app: 'loop-app', action: 'restart', args: { name: 'web' } });
+    assert.deepEqual([r.httpStatus, r.status, r.command, r.approval, r.task], [502, 'refused', null, null, null]);
+  } finally { untrap(); }
+  assert.equal(live(), 0); assert.equal(rowsOf().length, 0);
+  assert.deepEqual(db.all('SELECT decided_by FROM approvals').map(a => a.decided_by), ['zentrale-withdrawn']);
+  // an approval of someone else for the same verb is not touched
+  fresh();
+  db.run("INSERT INTO approvals (id, source, verb, args, reason, expires_at, created_at) VALUES ('apr_other', 'lina', 'restart-container', '[\"web\"]', 'other', ?, ?)", Date.now() + 600000, Date.now());
+  trap();
+  try { await assert.rejects(actMod.dispatch((await (async () => { reg.setRegistry(befRegistry()); const w = await act({ app: 'loop-app', action: 'restart', args: { name: 'web' } }); cmds.setReady(w.command, { by: phone.id, how: 'typed' }); return w.command; })())), /dispatch: /); } finally { untrap(); }
+  assert.deepEqual(db.all("SELECT id FROM approvals WHERE status = 'pending'").map(a => a.id), ['apr_other']);
+  assert.deepEqual(fetched, []);
+});

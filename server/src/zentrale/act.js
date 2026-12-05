@@ -1,7 +1,7 @@
 // Act and open (D18, D19): the one place that decides whether a command runs, waits or is refused. It only writes
 // the queue and the log; it never calls a computer and never runs anything (D2): there is no fetch and no
 // child_process here. Hermes gets a server-op task through createTask, and Kevin's yes reaches its approval through decideApproval (D8). Contract: docs/zentrale.md.
-import { db } from '../db.js';
+import { db, j } from '../db.js';
 import { READ_VERBS, WRITE_VERBS, createTask, cancelTask } from '../routes/tasks.js';
 import { decideApproval } from '../routes/approvals.js';
 import { zentraleRegistry, appOf, ownDevice, labelOf } from './registry.js';
@@ -100,9 +100,12 @@ function route(app, entry, kind, device, now) {
 
 /* ---------- the shared flow ---------- */
 
+// Hand-overs to Hermes that passed the cap check but whose command is not stored yet (createTask is async). They count as
+// open, so two calls at 49 open commands cannot both pass: the check and the reservation happen in one synchronous step.
+let reserved = 0;
 function openCount(now) {
   sweep(now);
-  return db.get("SELECT COUNT(*) AS n FROM commands WHERE status IN ('waiting', 'ready', 'sent')").n;
+  return db.get("SELECT COUNT(*) AS n FROM commands WHERE status IN ('waiting', 'ready', 'sent')").n + reserved;
 }
 
 async function run(kind, { caller, app: appId, name, args, device, formOk }, now) {
@@ -171,6 +174,7 @@ async function run(kind, { caller, app: appId, name, args, device, formOk }, now
     // Hermes, ready: the task comes from createTask, then the command, its move to sent, the log line and the counter
     // are one transaction. The contract is read again right inside it, and if anything fails the task is withdrawn.
     let made = null;
+    reserved++;                                  // no await between the cap check above and here
     try {
       const task = await makeTask({ app: app.id, name, args, rev: app.rev });
       made = task;
@@ -186,7 +190,7 @@ async function run(kind, { caller, app: appId, name, args, device, formOk }, now
       if (!(e instanceof HandOverError)) throw e;
       console.error('zentrale: dispatch', e.message);
       return toLog(answer(502, { status: 'refused', reason: 'could not hand this over to Hermes', ...info }), logArgs);
-    }
+    } finally { reserved--; }
   } catch (e) {
     if (!(e instanceof Stop)) throw e;
     return toLog(answer(e.code, { status: 'refused', reason: e.message, ...info }), args);
@@ -230,7 +234,26 @@ class HandOverError extends Error {}
 async function makeTask({ app: appId, name, args, rev }) {
   let input;
   try { input = taskInput({ app: appId, name, args, rev }); } catch (e) { throw new HandOverError(`dispatch: ${e.message}`); }
-  try { return await createTask(input, 'zentrale'); } catch (e) { throw new HandOverError(`dispatch: ${e.message}`); }
+  return serial(async () => {
+    const before = openApprovals(input.params);
+    try { return await createTask(input, 'zentrale'); } catch (e) {
+      dropOrphans(input.params, before);
+      throw new HandOverError(`dispatch: ${e.message}`);
+    }
+  });
+}
+
+// createTask stores a write verb's approval before the task row (and awaits its push in between). When the task row
+// then fails, nobody holds that approval. One createTask at a time from here, so what is new afterwards, matches the
+// verb and has no task is ours; it is rejected with decideApproval (D8), not left for Kevin to approve.
+let chain = Promise.resolve();
+const serial = fn => { const next = chain.then(fn); chain = next.catch(() => {}); return next; };
+const openApprovals = ({ verb, args }) => db.all("SELECT id FROM approvals WHERE source = 'lina' AND verb = ? AND args = ? AND status = 'pending'", verb, j.str(args)).map(r => r.id);
+function dropOrphans(params, before) {
+  for (const id of openApprovals(params)) {
+    if (before.includes(id) || db.get('SELECT 1 FROM agent_tasks WHERE approval_id = ?', id)) continue;
+    try { decideApproval(id, false, 'zentrale-withdrawn'); } catch (e) { console.error('zentrale: withdraw approval', e.message); }
+  }
 }
 
 /** What createTask gets for a command; throws when the command no longer matches the contract it was made for. */
