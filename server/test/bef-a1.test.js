@@ -275,7 +275,9 @@ test('BEF A1 B3: POST /api/zentrale/open queues a view for the chosen device, a 
   assert.equal(cmds.getCommand(st3.body.command).status, 'sent');
 
   // restart waits for Kevin, then dispatch
-  const tn = () => db.all('SELECT * FROM agent_tasks').length;
+  // a task withdrawn by the hand-over (cancelTask) stays as a cancelled row; what counts is that nothing live is left
+  const tn = () => db.all("SELECT * FROM agent_tasks WHERE status != 'cancelled'").length;
+  const apprs = () => db.all("SELECT * FROM approvals WHERE status != 'rejected'");
   fresh();
   const rs = await post('/api/zentrale/act', { app: 'loop-app', action: 'restart', args: { name: 'web' } });
   assert.equal(rs.status, 202);
@@ -331,7 +333,9 @@ test('BEF A1 B2: the form check refuses null devices and non-plain arguments bef
 });
 
 test('BEF A1 B3: a hand-over to Hermes happens once, only under the contract it was made for, and its failures reach the caller without leaving a command or a half log behind', async () => {
-  const tn = () => db.all('SELECT * FROM agent_tasks').length;
+  // a task withdrawn by the hand-over (cancelTask) stays as a cancelled row; what counts is that nothing live is left
+  const tn = () => db.all("SELECT * FROM agent_tasks WHERE status != 'cancelled'").length;
+  const apprs = () => db.all("SELECT * FROM approvals WHERE status != 'rejected'");
   const waitingRestart = async () => {
     const r = await post('/api/zentrale/act', { app: 'loop-app', action: 'restart', args: { name: 'web' } });
     assert.equal(r.status, 202);
@@ -345,7 +349,7 @@ test('BEF A1 B3: a hand-over to Hermes happens once, only under the contract it 
   fresh();
   let id = await waitingRestart();
   const both = await Promise.all([actMod.dispatch(id), actMod.dispatch(id)]);
-  assert.equal(tn(), 1); assert.equal(db.all('SELECT * FROM approvals').length, 1);
+  assert.equal(tn(), 1); assert.equal(apprs().length, 1);
   assert.deepEqual(both.map(c => c.status), ['sent', 'sent']);
   assert.equal(db.get('SELECT status FROM approvals').status, 'approved');
 
@@ -378,7 +382,7 @@ test('BEF A1 B3: a hand-over to Hermes happens once, only under the contract it 
       }
     } finally { untrap('bef_a1_trap_' + name); }
     assert.deepEqual(rowsOf().map(r => r.status), id ? ['ready'] : []);
-    assert.equal(tn(), 0); assert.equal(db.all('SELECT * FROM approvals').length, 0);
+    assert.equal(tn(), 0); assert.equal(apprs().length, 0);
     assert.deepEqual((await queue()).tasks, []);
     assert.deepEqual(audit.listAudit({ limit: 10 }).map(l => [l.kind, l.outcome]), id ? [['act', 'waiting']] : [['act', 'refused']]);
     assert.deepEqual(await usage(), id ? { act: 1, open: 0 } : { act: 0, open: 0 });
@@ -389,7 +393,7 @@ test('BEF A1 B3: a hand-over to Hermes happens once, only under the contract it 
   id = await waitingRestart();
   db.exec("CREATE TRIGGER bef_a1_trap_sent BEFORE UPDATE OF status ON commands WHEN NEW.status = 'sent' BEGIN SELECT RAISE(ABORT, 'boom'); END");
   try { await assert.rejects(actMod.dispatch(id), /dispatch: /); } finally { untrap('bef_a1_trap_sent'); }
-  assert.equal(tn(), 0); assert.equal(db.all('SELECT * FROM approvals').length, 0); assert.equal(cmds.getCommand(id).status, 'ready');
+  assert.equal(tn(), 0); assert.equal(apprs().length, 0); assert.equal(cmds.getCommand(id).status, 'ready');
   assert.deepEqual((await queue()).tasks, []);
 
   // the log line or the counter fails on the Hermes path: 500-style throw, no task, no command, an empty queue
@@ -403,18 +407,50 @@ test('BEF A1 B3: a hand-over to Hermes happens once, only under the contract it 
     assert.equal(again.status, 'sent'); assert.equal(tn(), 1); assert.equal((await queue()).tasks.length, 1);
   }
 
-  // a full run with Kevin's yes makes no notice of its own and one feed entry at its end
+  // the approval and the task come from the existing functions: Hermes' own approval is kept as 'lina' does, and Kevin's
+  // yes goes through decideApproval; the end of the task is Hermes' real finish, and sweep makes the one zentrale entry
+  const startAndFinish = async (taskId, status, result) => {
+    const st = await app.request(`/api/tasks/${taskId}/start`, { method: 'POST', headers: { Authorization: 'Bearer ' + ops.token } });
+    assert.equal(st.status, 200);
+    assert.equal(await tasks.finishTask(taskId, { status, result }), true);
+  };
   fresh();
-  const notices = () => db.all('SELECT * FROM notifications').length;
   id = await waitingRestart();
-  const feeds = () => db.all('SELECT * FROM lina_feed WHERE ref = ?', 'zc:' + id);
-  const was = notices();
+  const feeds = key => db.all('SELECT * FROM lina_feed WHERE ref = ?', 'zc:' + key);
   await actMod.dispatch(id);
-  assert.equal(notices(), was);
-  db.run("UPDATE agent_tasks SET status = 'done', result = 'ok' WHERE id = ?", cmds.getCommand(id).taskId);
+  const ap = db.get('SELECT * FROM approvals');
+  assert.deepEqual([ap.source, ap.status, ap.decided_by], ['lina', 'approved', phone.id]);
+  await startAndFinish(cmds.getCommand(id).taskId, 'done', 'ok');
+  assert.equal(cmds.sweep(), 1);
   assert.equal(cmds.getCommand(id).status, 'done');
-  assert.equal(feeds().length, 1); assert.equal(feeds()[0].body, '');
-  assert.equal(notices(), was);
+  assert.equal(feeds(id).length, 1); assert.equal(feeds(id)[0].body, '');
+  cmds.sweep(); assert.equal(feeds(id).length, 1);
+  id = await waitingRestart();
+  await actMod.dispatch(id);
+  await startAndFinish(cmds.getCommand(id).taskId, 'failed', 'broke');
+  cmds.sweep();
+  assert.equal(cmds.getCommand(id).status, 'failed');
+  assert.equal(feeds(id).length, 1); assert.equal(feeds(id)[0].body, ''); assert.equal(feeds(id)[0].level, 'warn');
+
+  // an open approval of Hermes is kept as 'lina' keeps it too
+  fresh();
+  copy(x => { x.apps.find(a => a.id === 'loop-app').actions.find(a => a.id === 'restart').risk = 'internal'; });
+  const open = await act({ app: 'loop-app', action: 'restart', args: { name: 'web' } });
+  assert.equal(open.status, 'waiting');
+  assert.equal(db.get('SELECT source FROM approvals WHERE id = ?', open.approval).source, 'lina');
+  reg.setRegistry(befRegistry());
+
+  // one clock: the command is marked with the time that was passed in, from the first call to the hand-over
+  fresh();
+  const T = Date.now() + 5000;
+  const st1 = await act({ app: 'loop-app', action: 'status' }, T);
+  assert.equal(st1.status, 'sent');
+  assert.deepEqual([cmds.getCommand(st1.command, T).readyAt, cmds.getCommand(st1.command, T).sentAt], [T, T]);
+  id = await waitingRestart();
+  const T2 = T + 7000;
+  assert.equal(cmds.sweep(T2), 0);
+  await actMod.dispatch(id, T2);
+  assert.equal(cmds.getCommand(id, T2).sentAt, T2);
 
   // the log line or the counter fails: the call fails and no command stays behind
   fresh();

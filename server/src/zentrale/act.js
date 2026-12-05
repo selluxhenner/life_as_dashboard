@@ -1,9 +1,9 @@
 // Act and open (D18, D19): the one place that decides whether a command runs, waits or is refused. It only writes
 // the queue and the log; it never calls a computer and never runs anything (D2): there is no fetch and no
-// child_process here. Hermes gets a server-op task through createTask. Contract: docs/zentrale.md.
-import { db, j } from '../db.js';
-import { uid, randomToken } from '../lib/crypto.js';
-import { READ_VERBS, WRITE_VERBS } from '../routes/tasks.js';
+// child_process here. Hermes gets a server-op task through createTask, and Kevin's yes reaches its approval through decideApproval (D8). Contract: docs/zentrale.md.
+import { db } from '../db.js';
+import { READ_VERBS, WRITE_VERBS, createTask, cancelTask } from '../routes/tasks.js';
+import { decideApproval } from '../routes/approvals.js';
 import { zentraleRegistry, appOf, ownDevice, labelOf } from './registry.js';
 import { listLinks } from './links.js';
 import { countUsage } from './usage.js';
@@ -168,22 +168,25 @@ async function run(kind, { caller, app: appId, name, args, device, formOk }, now
       }
       return res;
     }
-    // Hermes, ready: the command, the task (and its approval), the state change, the log line and the counter are one
-    // transaction. Nothing is visible to Hermes before it commits, and a failure anywhere leaves nothing behind.
-    let res;
+    // Hermes, ready: the task comes from createTask, then the command, its move to sent, the log line and the counter
+    // are one transaction. The contract is read again right inside it, and if anything fails the task is withdrawn.
+    let made = null;
     try {
-      res = db.tx(() => {
-        const made = make();
-        const task = handOverNow(made, now);
-        const base = { status: 'sent', command: made.id, risk, device: way.device, online: way.online, task: task.taskId };
-        return toLog(task.approvalId ? answer(202, { ...base, status: 'waiting', approval: task.approvalId }) : answer(200, base), logArgs);
+      const task = await makeTask({ app: app.id, name, args, rev: app.rev });
+      made = task;
+      const res = db.tx(() => {
+        const cmd = make();
+        const sent = commit(cmd, task, now);
+        const base = { status: 'sent', command: cmd.id, risk, device: way.device, online: way.online, task: task.id };
+        return toLog(sent.approvalId ? answer(202, { ...base, status: 'waiting', approval: sent.approvalId }) : answer(200, base), logArgs);
       });
+      return res;
     } catch (e) {
+      if (made) withdraw(made);
       if (!(e instanceof HandOverError)) throw e;
       console.error('zentrale: dispatch', e.message);
       return toLog(answer(502, { status: 'refused', reason: 'could not hand this over to Hermes', ...info }), logArgs);
     }
-    return res;
   } catch (e) {
     if (!(e instanceof Stop)) throw e;
     return toLog(answer(e.code, { status: 'refused', reason: e.message, ...info }), args);
@@ -222,45 +225,52 @@ export async function dispatch(id, now = Date.now()) {
 
 class HandOverError extends Error {}
 
-/** The hand-over itself, synchronous and inside the caller's transaction: it re-reads the contract right here, makes
-    the server-op task (and, for a write verb, its approval), and moves the command ready to sent. Nothing is awaited,
-    so the contract cannot change in between and Hermes sees nothing before the transaction commits. It does not use
-    createTask: that one awaits and pushes a second notice to Kevin for what he has decided here already. */
-function handOverNow(cmd, now) {
-  try {
-    const app = appOf(cmd.app);
-    // The command was made and approved for exactly this contract; a changed one never runs under the old yes.
-    if (!app || app.rev !== cmd.rev) throw new Error(`the contract of ${cmd.app} changed since ${cmd.id} was made`);
-    const entry = Array.isArray(app.actions) ? app.actions.find(x => x && x.id === cmd.name) : null;
-    if (!entry) throw new Error(`${cmd.app}/${cmd.name} is no longer declared`);
-    const way = resolveForServer(entry, cmd.args);
-    const label = entry.label ? String(entry.label) : cmd.name;
-    const title = label.trim().slice(0, 120);
-    if (title.length < 3) throw new Error('the label is too short for a task title');
-    const reason = (entry.confirm ? String(entry.confirm) : label).trim().slice(0, 300);
-    const at = Date.now();
-    const taskId = uid('tsk_');
-    let approvalId = null;
-    if (WRITE_VERBS.includes(way.verb)) {
-      approvalId = 'apr_' + randomToken(16);
-      const yes = !!cmd.decidedBy;
-      db.run('INSERT INTO approvals (id, source, verb, args, reason, status, decided_by, decided_at, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        approvalId, 'zentrale', way.verb, j.str(way.args), reason, yes ? 'approved' : 'pending', yes ? cmd.decidedBy : null, yes ? at : null, at + 3600000, at);
-    }
-    db.run(`INSERT INTO agent_tasks (id, target, kind, title, params, reason, source, status, approval_id, updated_at, created_at)
-      VALUES (?, 'hermes', 'server-op', ?, ?, ?, 'zentrale', ?, ?, ?, ?)`, taskId, title, j.str(way), reason, approvalId ? 'awaiting_approval' : 'queued', approvalId, at, at);
-    // Kevin's yes already covers it: no approval is left open for it. Without his yes the approval stays open and the command says so.
-    const hold = approvalId && !cmd.decidedBy;
-    if (!markSent(cmd.id, hold ? { taskId, approvalId } : { taskId }, now)) throw new Error(`${cmd.id} ended while its task was made`);
-    return { taskId, approvalId: hold ? approvalId : null };
-  } catch (e) {
-    throw new HandOverError(`dispatch: ${e.message}`);
+/** Reads the contract again and makes the server-op task with createTask (so its approval is Hermes' own, as always).
+    Throws HandOverError when the contract is gone or changed, or when createTask refuses. Returns the task. */
+async function makeTask({ app: appId, name, args, rev }) {
+  let input;
+  try { input = taskInput({ app: appId, name, args, rev }); } catch (e) { throw new HandOverError(`dispatch: ${e.message}`); }
+  try { return await createTask(input, 'zentrale'); } catch (e) { throw new HandOverError(`dispatch: ${e.message}`); }
+}
+
+/** What createTask gets for a command; throws when the command no longer matches the contract it was made for. */
+function taskInput({ app: appId, name, args, rev }) {
+  const app = appOf(appId);
+  // the command was made and approved for exactly this contract; a changed one never runs under the old yes
+  if (!app || app.rev !== rev) throw new Error(`the contract of ${appId} changed since this command was made`);
+  const entry = Array.isArray(app.actions) ? app.actions.find(x => x && x.id === name) : null;
+  if (!entry) throw new Error(`${appId}/${name} is no longer declared`);
+  const way = resolveForServer(entry, args);
+  const label = entry.label ? String(entry.label) : name;
+  return { kind: 'server-op', title: label, params: way, reason: entry.confirm ? String(entry.confirm) : label };
+}
+
+/** Synchronous, inside the caller's transaction: checks the contract once more, moves the command ready to sent, and
+    gives Kevin's yes to Hermes' own approval when the command carries it. Returns { approvalId } (open one or null). */
+function commit(cmd, task, now) {
+  try { taskInput(cmd); } catch (e) { throw new HandOverError(`dispatch: ${e.message}`); }
+  const hold = task.approvalId && !cmd.decidedBy;
+  if (!markSent(cmd.id, hold ? { taskId: task.id, approvalId: task.approvalId } : { taskId: task.id }, now)) {
+    throw new HandOverError(`dispatch: ${cmd.id} ended while its task was made`);
   }
+  if (task.approvalId && cmd.decidedBy) decideApproval(task.approvalId, true, cmd.decidedBy);
+  return { approvalId: hold ? task.approvalId : null };
+}
+
+/** The transaction did not commit: the task made for it is withdrawn (cancelTask also rejects its approval). */
+function withdraw(task) {
+  try { cancelTask(task.id); } catch (e) { console.error('zentrale: withdraw', e.message); }
 }
 
 async function handOver(id, now) {
   const cmd = getCommand(id, now);
   if (!cmd || cmd.status !== 'ready' || cmd.target !== 'hermes') return cmd;
-  db.tx(() => handOverNow(cmd, now));
+  const task = await makeTask(cmd);
+  try {
+    db.tx(() => { commit(getCommand(id, now) || cmd, task, now); });
+  } catch (e) {
+    withdraw(task);
+    throw e instanceof HandOverError ? e : new HandOverError(`dispatch: ${e.message}`);
+  }
   return getCommand(id, now);
 }
