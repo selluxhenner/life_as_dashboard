@@ -140,7 +140,8 @@ function say(text, lang, audio) {
    watch for the whole answer, armed when her voice starts (it learns her echo from her first syllable), so there is
    no blind moment between sentences (or during a lookup between two of them). His voice or a tap ends it; what she
    had not said yet is kept in `left`, and pieces that still come in follow it, or go to `forward` (the answer that
-   picks up where she was, when his cut-in was only a cough). asked: she said a question in full, so he heard it. */
+   picks up where she was, when his cut-in was only a cough). asked: she said a question in full, so he heard it;
+   whole: he heard all of it (no cut-in, no tap, nothing blocked). */
 function answer(my) {
   const queue = [], c0 = cuts;
   let wake = null, ended = false, current = null, unwatch = null;
@@ -148,6 +149,7 @@ function answer(my) {
   const a = {
     said: [], left: [], cut: false, heard: true, forward: null,
     get asked() { return a.said.some(t => /\?["”’)]*$/.test(t)); },
+    get whole() { return !a.cut && cuts === c0 && a.heard && ended && !queue.length; },
     add(piece) {
       if (!piece || !piece.text) return;
       if (!a.cut) { queue.push(piece); kick(); } else if (a.forward) a.forward.add(piece); else a.left.push(piece);
@@ -171,16 +173,15 @@ function answer(my) {
           set({ state: 'speaking', reply: [...a.said, current.text].join(' ') });
           const piece = current;
           const ok = await new Promise(done => {
-            let watch = null;
+            // something else took the voice (a Listen button): her piece is over, never wait for it forever
+            const watch = setInterval(() => { if (speakingWhat() !== 'talk' && endSpeech) endSpeech(); }, 250);
             const over = v => { clearInterval(watch); endSpeech = null; done(v); };
             endSpeech = () => over(true);
             speak(piece.text, () => endSpeech && endSpeech(), { what: 'talk', lang: piece.lang, audioData: piece.audio || undefined,
               onBlocked: () => over(false) });
-            // something else took the voice (a Listen button): her piece is over, never wait for it forever
-            watch = setInterval(() => { if (speakingWhat() !== 'talk' && endSpeech) endSpeech(); }, 250);
           });
           if (!ok) { a.heard = false; break; }
-          if (!a.cut) a.said.push(piece.text);
+          if (!a.cut && cuts === c0) a.said.push(piece.text);     // a tap stopped it: not heard in full
           current = null;
         }
       } finally { unwatch?.(); }
@@ -223,7 +224,7 @@ async function converse(context, { followUp = false } = {}) {
   let cutOff = null, prevDone = null;                             // the answer he cut into, and when its turn is saved
   // What she asks yes/no about counts only once he heard the question: the answer he cut off before it doesn't.
   const settle = (handled, a) => handled.then(r => {
-    if (my === run && r) awaiting = { ids: a.asked || !a.cut ? (r.awaiting || []).map(x => x.id).join(',') : '', at: Date.now() };
+    if (my === run && r) awaiting = { ids: a.asked || a.whole ? (r.awaiting || []).map(x => x.id).join(',') : '', at: Date.now() };
     return r;
   }, () => null);
   try {
@@ -279,7 +280,8 @@ async function converse(context, { followUp = false } = {}) {
         await a.play();
         if (my !== run) return;
         cutOff = a.cut ? { a, handled } : null;
-        if (!a.cut) await settle(handled, a);
+        if (a.cut) prevDone = settle(handled, a);                 // a question heard in this part still counts
+        else await settle(handled, a);
         continue;
       }
       cutOff = null;

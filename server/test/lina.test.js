@@ -526,6 +526,11 @@ test('streamed turn: the first sentence comes alone and voiced, the rest follows
   cut.flush();
   // "Sure." alone is too short to voice on its own; later pieces gather sentences to about 60 characters
   assert.deepEqual(pieces, ['Sure. You have three meetings tomorrow.', 'The first is at nine with Anna. Then lunch. Shall I move it?']);
+  const list = [];
+  const cutList = sentenceCutter(p => list.push(p));
+  cutList.push('Your todos for today:\nMilk\nBread\nEggs\nCall the dentist about Friday.\n');
+  cutList.flush();
+  assert.deepEqual(list, ['Your todos for today:', 'Milk\nBread\nEggs\nCall the dentist about Friday.']);   // a list is not one voice per line
 
   const tomorrow = addDays(localDate(), 1);
   script.push(() => [

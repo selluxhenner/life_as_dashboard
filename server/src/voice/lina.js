@@ -227,8 +227,8 @@ export async function preparedState(id) {
 /**
  * Cuts the model's text into pieces to voice while it is still writing: the first piece is the first sentence (at
  * least `first` characters), so she starts at once; later ones gather sentences up to `min` characters, so the voice
- * keeps its flow and there are fewer requests. A line break always cuts: the runner writes one when the model stops
- * to use its tools, so what it said before a lookup is said before it. push(delta) as text comes in, flush() at the end.
+ * keeps its flow and there are fewer requests. push(delta) as text comes in, flush() at the end of a step (the model
+ * stops to use its tools: what it said before a lookup is said before it) and of the answer.
  */
 export function sentenceCutter(emit, { first = 12, min = 60 } = {}) {
   let buf = '', count = 0;
@@ -238,8 +238,7 @@ export function sentenceCutter(emit, { first = 12, min = 60 } = {}) {
     let m;
     while ((m = re.exec(buf))) {
       const end = m.index + m[0].length;
-      const len = buf.slice(0, end).trim().length;
-      if (len >= need || (m[0] === '\n' && len)) return end;      // a line break ends a step (tools run next): say it now
+      if (buf.slice(0, end).trim().length >= need) return end;
     }
     return -1;
   };
@@ -369,7 +368,11 @@ export async function linaTurn({ audio, type, prepared: prepId, conversationId, 
     const onEvent = ev => {
       if (ev.type === 'tool') { tools.push({ name: ev.name, status: ev.status, summary: ev.summary }); onTool?.(ev.name); }
       else if (ev.type === 'ui') ui.push({ action: ev.action, data: ev.data });
-      else if (ev.type === 'text') { if (ev.text.trim()) writing = true; cutter?.push(ev.text); }
+      else if (ev.type === 'text') {
+        if (ev.text.trim()) writing = true;
+        cutter?.push(ev.text);
+        if (ev.step) cutter?.flush();                             // the tools run now: say what it wrote before them
+      }
     };
     let r;
     try {

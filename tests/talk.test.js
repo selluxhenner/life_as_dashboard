@@ -172,4 +172,28 @@ describe('Lina talks while she writes', () => {
     await talkUntilIdle();
     expect(h.spoken).toEqual(['Tomorrow you have three meetings.', 'Tomorrow you have three meetings.', 'The first is at nine with Anna.']);
   });
+
+  it('a tap that stops her before the question leaves nothing for a "yes" to approve', async () => {
+    const mod = await import('../src/voice/talk.js');
+    h.onSpeak = text => {
+      if (text !== 'I found Max’s address.') return;
+      setTimeout(() => mod.toggleTalk(), 3);                              // he taps while she speaks
+      return 'hold';
+    };
+    h.records = [wav, () => { h.liveText = 'ja'; return wav(); }];
+    const sent = [];
+    h.turns = [
+      async (opts, cb) => {
+        cb.onSay(piece(0, 'I found Max’s address.'));
+        cb.onSay(piece(1, 'Shall I send him the invite?'));
+        await tick(20);
+        return { heard: 'invite Max', reply: 'x', awaiting: [{ id: 'act_5' }], tools: [] };
+      },
+      async opts => { sent.push(opts); return { heard: 'ja', reply: '', awaiting: [], tools: [] }; }
+    ];
+    mod.toggleTalk();
+    for (let i = 0; i < 200 && (mod.talk.state !== 'idle' || i < 2); i++) await tick(5);
+    expect(h.spoken).toEqual(['I found Max’s address.']);
+    expect(sent[0].awaiting).toBe('');
+  });
 });
