@@ -7,6 +7,8 @@ import { refreshLoopback } from '../zentrale/sources.js';
 import { countUsage, usageDays } from '../zentrale/usage.js';
 import { waitingList, decideWaiting } from '../zentrale/waiting.js';
 import { listAudit } from '../zentrale/audit.js';
+import { venturePage } from '../zentrale/venture.js';
+import { speakerOf } from '../zentrale/speaker.js';
 
 export const zentrale = new Hono();
 
@@ -15,6 +17,17 @@ zentrale.get('/zentrale/lage', async c => {
   try { await refreshLoopback(now); } catch (e) { console.error('zentrale: loopback', e.message); }
   if (c.req.query('seen') === '1') countUsage('lage', now);
   return c.json(zentraleLage(now));
+});
+
+zentrale.get('/zentrale/venture/:id', async c => {
+  const now = Date.now();
+  try { await refreshLoopback(now); } catch (e) { console.error('zentrale: loopback', e.message); }
+  if (c.req.query('seen') === '1') countUsage('lage', now);
+  const said = speakerOf(c.get('user'), c.req.query('computer'));
+  const here = said && (zentraleRegistry().devices || []).some(d => d && d.name === said && d.status === 'active') ? said : null;
+  const page = venturePage(c.req.param('id'), { here }, now);
+  if (page.error) throw new HttpError(page.status, page.error);
+  return c.json(page);
 });
 
 zentrale.get('/zentrale/usage', c => {
