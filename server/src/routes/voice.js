@@ -7,7 +7,7 @@ import { synthesize, transcribe, ttsEngine, sttEngine, elevenChoice } from '../v
 import { elevenVoices, elevenAccount, elevenRealtimeToken, REALTIME_STT_URL, ELEVEN_MODELS } from '../voice/eleven.js';
 import { briefingScript } from '../jobs/briefing.js';
 import { worldScript } from '../jobs/news.js';
-import { linaTurn, prepareTurn, hasPrepared, preparedState, preparedVoice } from '../voice/lina.js';
+import { linaTurn, linaTurnStream, prepareTurn, hasPrepared, preparedState, preparedVoice } from '../voice/lina.js';
 import { warmQuick, quickFor } from '../agent/runner.js';
 import { accessSync, constants as fsConstants } from 'node:fs';
 import { vaultConnected, vaultRoot, vaultOverview, readNote } from '../connectors/obsidian.js';
@@ -52,7 +52,7 @@ async function recording(c) {
    about), wake=1, context=briefing|world (what Kevin just listened to).
    prepared=<id from /voice/prepare>: no audio, the words were sent when Kevin paused. 409 when the id is unknown
    (expired, server restarted): the app then sends the recording itself. */
-voice.post('/voice/turn', async c => {
+async function turnArgs(c) {
   const type = c.req.header('Content-Type') || 'audio/wav';
   const q = c.req.query();
   const prepared = /^prep_\w+$/.test(q.prepared || '') ? q.prepared : null;
@@ -61,7 +61,21 @@ voice.post('/voice/turn', async c => {
   const conversationId = /^conv_\w+$/.test(q.conversationId || '') ? q.conversationId : null;
   const awaiting = String(q.awaiting || '').split(',').filter(id => /^(act|tsk|wbk|cmd)_\w+$/.test(id)).slice(0, 5);
   const context = ['briefing', 'world'].includes(q.context) ? q.context : null;
-  return c.json(await linaTurn({ audio: buf, type, prepared, conversationId, awaiting, viaWake: q.wake === '1', context, acked: q.acked === '1' }));
+  // cut=1: he talked over her last answer, so he didn't hear all of it
+  return { audio: buf, type, prepared, conversationId, awaiting, viaWake: q.wake === '1', context, acked: q.acked === '1', interrupted: q.cut === '1' };
+}
+voice.post('/voice/turn', async c => c.json(await linaTurn(await turnArgs(c))));
+
+/* The same turn, streamed: one JSON line per event (linaTurnStream), so the app plays her first sentence while she is
+   still writing the rest. A bad request still fails with its status before anything is streamed. */
+voice.post('/voice/turn/stream', async c => {
+  const args = await turnArgs(c);
+  const enc = new TextEncoder();
+  let out, gone = false;
+  const body = new ReadableStream({ start(ctrl) { out = ctrl; }, cancel() { gone = true; } });
+  const send = ev => { if (gone) return; try { out.enqueue(enc.encode(JSON.stringify(ev) + '\n')); } catch { gone = true; } };
+  linaTurnStream(args, send, { stopped: () => gone }).finally(() => { if (!gone) try { out.close(); } catch { /* closed */ } });
+  return c.body(body, 200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
 });
 
 /* Kevin paused (or the live transcript looks like a whole request): what he said so far, thought through ahead;

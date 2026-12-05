@@ -150,9 +150,12 @@ async function runTool(name, input, ctx) {
     if (t.ui && result && !result.error) ctx.onEvent?.({ type: 'ui', action: name, data: result });
     // propose (Lina's suggestions from the background, agent/watch.js) is logged like internal: the table only knows those
     if (t.risk === 'internal' || t.risk === 'propose') {
-      db.run(`INSERT INTO agent_actions (id, run_id, tool, input, risk, status, summary, result, created_at, decided_at) VALUES (?, ?, ?, ?, 'internal', 'done', ?, ?, ?, ?)`,
-        actionId, ctx.runId, name, j.str(parsed.data), t.summary(parsed.data), j.str(result), Date.now(), Date.now());
-      ctx.onEvent?.({ type: 'tool', name, status: 'done', summary: t.summary(parsed.data) });
+      // a refused or failed command is logged and reported as failed; the model still gets the structured answer below
+      const failed = (name === 'act' || name === 'open_view') && (result?.status === 'refused' || !!result?.error);
+      const state = failed ? 'failed' : 'done';
+      db.run(`INSERT INTO agent_actions (id, run_id, tool, input, risk, status, summary, result, created_at, decided_at) VALUES (?, ?, ?, ?, 'internal', ?, ?, ?, ?, ?)`,
+        actionId, ctx.runId, name, j.str(parsed.data), state, t.summary(parsed.data), j.str(result), Date.now(), Date.now());
+      ctx.onEvent?.({ type: 'tool', name, status: state, summary: t.summary(parsed.data) });
     } else ctx.onEvent?.({ type: 'tool', name, status: 'read', summary: name.replace(/_/g, ' ') });
     return { content: JSON.stringify(result ?? { ok: true }).slice(0, 30000), result };
   } catch (e) {
@@ -198,6 +201,12 @@ export async function runAgent({ message, conversationId, trigger = 'chat', allo
       if (msg.stop_reason === 'refusal') { onEvent?.({ type: 'text', text: '\n[The model declined this request.]' }); break; }
       const uses = msg.content.filter(b => b.type === 'tool_use');
       if (msg.stop_reason !== 'tool_use' || !uses.length) break;
+      // what it said before the tools ends here (step: a voice can say it now, while they run)
+      if (finalText) {
+        const nl = !finalText.endsWith('\n');
+        if (nl) finalText += '\n';
+        onEvent?.({ type: 'text', text: nl ? '\n' : '', step: true });
+      }
       const results = [], outcomes = [];
       for (const u of uses) {
         const r = await runTool(u.name, u.input, ctx);
@@ -206,7 +215,6 @@ export async function runAgent({ message, conversationId, trigger = 'chat', allo
       }
       messages.push({ role: 'user', content: results }); saveMsg(cid, 'user', results);
       if (quick && settled(uses, outcomes, lastText)) break;  // said and done: no second call just to confirm
-      if (finalText && !finalText.endsWith('\n')) { finalText += '\n'; onEvent?.({ type: 'text', text: '\n' }); }
     }
     db.run('UPDATE agent_runs SET finished_at = ?, status = ?, summary = ? WHERE id = ?', Date.now(), 'done', finalText.slice(0, 200), runId);
   } catch (e) {

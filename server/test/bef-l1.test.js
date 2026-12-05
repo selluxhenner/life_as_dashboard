@@ -238,7 +238,7 @@ test('BEF L1 B2: a spoken yes approves only the one outward command Lina just as
   const actId = db.get("SELECT id FROM agent_actions WHERE status = 'pending' AND tool = 'draft_email'").id;
   const f = await sendNote();
   const mixed = await turn('yes', `?awaiting=${actId},${f}`);
-  assert.equal(mixed.reply, 'The email is ready: open it in the app to send it.');
+  assert.equal(mixed.reply, 'The email is ready: open it in the app to send it. A command is still waiting: decide it in Needs you.');
   assert.equal(db.get('SELECT status FROM agent_actions WHERE id = ?', actId).status, 'executed');
   assert.equal(row(f).status, 'waiting');
 
@@ -299,4 +299,76 @@ test('BEF L1 B3: text in a status line or a result that reads like an instructio
   const direct = await runner.runDirect([{ name: 'act', input: { app: 'desk-tool', action: 'ping' } }], { trigger: 'triage' });
   assert.deepEqual(direct.results[0].result, NOT_KEVIN);
   assert.equal(count('commands'), before.commands);
+});
+
+test('BEF L1 B1: the catalog names where each action and view can go, and never exceeds its limit', () => {
+  const lines = catalog.catalogContext().split('\n');
+  assert.ok(lines[1].startsWith('shop-app | Shop App | views: board (Board)') && lines[1].endsWith(' | on: box-one, box-two'));
+  assert.ok(lines[4].startsWith('vault-app | Vault App | views: vault (Vault)') && lines[4].endsWith(' | on: box-one'));
+  for (const limit of [0, 1, 50, 100, 150, 200, 300, 500]) assert.ok(catalog.catalogContext(limit).length <= limit, 'limit ' + limit);
+  assert.equal(catalog.catalogContext(100), '');
+  assert.deepEqual(catalog.catalogView('Open the Shop App Board'), { app: 'shop-app', view: 'board' });
+  assert.equal(catalog.catalogView('open the board'), null);
+  assert.equal(catalog.catalogView('open the calendar'), null);
+});
+
+test('BEF L1 B1: a refused act is logged as failed, the model still gets the answer and answers again', async () => {
+  script.push(() => [{ type: 'text', text: 'Wiping it.' }, { type: 'tool_use', id: 'tu_1', name: 'act', input: { app: 'desk-tool', action: 'wipe' } }]);
+  script.push(say('I could not do that.'));
+  const r = await turn('Hey Lina, wipe the desk tool', '?wake=1');
+  assert.equal(modelCalls().length, 2);
+  assert.equal(r.reply, 'I could not do that.');
+  const a = db.get("SELECT status, result FROM agent_actions WHERE tool = 'act' ORDER BY created_at DESC LIMIT 1");
+  assert.equal(a.status, 'failed');
+  assert.equal(JSON.parse(a.result).status, 'refused');
+  assert.ok(r.tools.some(t => t.name === 'act' && t.status === 'failed'));
+});
+
+test('BEF L1 B2: a view named in the catalog goes to open_view, not to a local page', async () => {
+  setSetting('lina', { people: [], quick: true, instant: true });
+  script.push(() => [{ type: 'tool_use', id: 'tu_1', name: 'open_view', input: { app: 'shop-app', view: 'board' } }]);
+  script.push(say('Opened.'));
+  const before = count('commands');
+  const r = await turn('Open the Shop App Board');
+  assert.deepEqual(r.ui || [], []);
+  assert.equal(modelCalls().length >= 1, true);
+  assert.equal(count('commands'), before + 1);
+  assert.equal(db.get('SELECT name FROM commands ORDER BY created_at DESC, rowid DESC LIMIT 1').name, 'board');
+  // a plain page still opens without the model
+  calls.length = 0;
+  const page = await turn('Open the plan');
+  assert.deepEqual(page.ui, [{ action: 'open_page', data: { page: 'plan' } }]);
+  assert.equal(modelCalls().length, 0);
+});
+
+test('BEF L1 B2: waiting commands are never swallowed by goodbye or page shortcuts, and are named next to a decided action', async () => {
+  const a = await sendNote('a1'), b = await sendNote('b1');
+  script.push(say('They wait in Needs you.'));
+  const stop = await turn('stop', `?awaiting=${a},${b}`);
+  assert.equal(modelCalls().length, 1);
+  assert.ok(stop.reply.length > 0);
+  assert.deepEqual([row(a).status, row(b).status], ['waiting', 'waiting']);
+  calls.length = 0;
+  script.push(say('Needs you has it.'));
+  const thanks = await turn('thanks', `?awaiting=${a}`);
+  assert.notEqual(thanks.end, true);
+  assert.ok(thanks.reply.includes('Needs you'));
+  // an invite-like action and a command: the yes decides the action and says the command still waits
+  await runner.runDirect([{ name: 'draft_email', input: { to: 'max@example.invalid', subject: 'Hi', body: 'Hi' } }]);
+  const actId = db.get("SELECT id FROM agent_actions WHERE status = 'pending' AND tool = 'draft_email' ORDER BY created_at DESC").id;
+  const mixed = await turn('Ja', `?awaiting=${actId},${a}`);
+  assert.ok(mixed.reply.includes('Needs you'));
+  assert.equal(row(a).status, 'waiting');
+});
+
+test('BEF L1 B2: a command decided elsewhere during the run is not awaited any more', async () => {
+  const { decideCommand } = await import('../src/zentrale/waiting.js');
+  script.push(() => [{ type: 'text', text: 'Sending it for your yes.' }, { type: 'tool_use', id: 'tu_1', name: 'act', input: { app: 'desk-tool', action: 'send', args: { note: 'elsewhere' } } }]);
+  script.push(() => {
+    const id = db.get("SELECT id FROM commands WHERE status = 'waiting' ORDER BY created_at DESC, rowid DESC").id;
+    decideCommand(id, 'reject', { by: 'phone', how: 'typed' });
+    return [{ type: 'text', text: 'Shall I send it?' }];
+  });
+  const r = await turn('Hey Lina, send the note elsewhere', '?wake=1');
+  assert.deepEqual(r.awaiting, []);
 });

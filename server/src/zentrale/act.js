@@ -1,8 +1,8 @@
 // Act and open (D18, D19): the one place that decides whether a command runs, waits or is refused. It only writes
 // the queue and the log; it never calls a computer and never runs anything (D2): there is no fetch and no
-// child_process here. Hermes gets a server-op task through createTask. Contract: docs/zentrale.md.
-import { db } from '../db.js';
-import { createTask, READ_VERBS, WRITE_VERBS } from '../routes/tasks.js';
+// child_process here. Hermes gets a server-op task through createTask, and Kevin's yes reaches its approval through decideApproval (D8). Contract: docs/zentrale.md.
+import { db, j } from '../db.js';
+import { READ_VERBS, WRITE_VERBS, createTask, cancelTask } from '../routes/tasks.js';
 import { decideApproval } from '../routes/approvals.js';
 import { zentraleRegistry, appOf, ownDevice, labelOf } from './registry.js';
 import { listLinks } from './links.js';
@@ -16,6 +16,7 @@ const ID_RE = /^[a-z0-9][a-z0-9_-]{0,59}$/;
 const SAFE_RE = /^[A-Za-z0-9_.:@/-]{1,120}$/;
 const MAX_OPEN = 50;
 const isObject = v => !!v && typeof v === 'object' && !Array.isArray(v);
+const isPlain = v => isObject(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 
 /** The answer. The status code hangs on it as a property that is not listed; only the route reads it. */
 function answer(httpStatus, { status, command = null, approval = null, reason = null, risk = null, device = null, online = null, task = null }) {
@@ -33,7 +34,7 @@ class Stop extends Error {
 
 function goodArgs(args) {
   if (args === undefined) return {};
-  if (!isObject(args)) return null;
+  if (!isPlain(args)) return null;
   const values = Object.values(args);
   if (values.length > 20) return null;
   for (const v of values) {
@@ -41,7 +42,7 @@ function goodArgs(args) {
   }
   return args;
 }
-const goodDevice = d => d === undefined || d === null || d === '' || (typeof d === 'string' && d.length <= 60);
+const goodDevice = d => d === undefined || (typeof d === 'string' && d.length <= 60);
 
 /* ---------- target and way (D17) ---------- */
 
@@ -71,8 +72,8 @@ function resolveForServer(action, args) {
 function route(app, entry, kind, device, now) {
   const links = listLinks(now);
   if (kind === 'action') {
-    const l = links.find(x => x.kind === 'app' && x.source === app.id);
-    if (l) return { target: 'app', device: '', online: l.online };
+    const mine = links.filter(x => x.kind === 'app' && x.source === app.id);
+    if (mine.length) return { target: 'app', device: '', online: mine.some(l => l.online) };
   }
   let cands = Array.isArray(entry.on) && entry.on.length ? entry.on : Array.isArray(app.on) && app.on.length ? app.on : null;
   if (!cands) {
@@ -81,9 +82,10 @@ function route(app, entry, kind, device, now) {
       : [];
   }
   const own = ownDevice();
-  const online = d => d === own || links.some(l => l.kind === 'node' && l.source === d && l.online);
+  const nodeLinks = d => links.filter(l => l.kind === 'node' && l.source === d);
+  const online = d => d === own || nodeLinks(d).some(l => l.online);
   let pick;
-  if (device) {
+  if (device !== undefined) {
     if (!cands.includes(device)) throw new Stop(422, `not available on ${device}`);
     pick = device;
   } else {
@@ -91,25 +93,26 @@ function route(app, entry, kind, device, now) {
     pick = cands.find(online) || cands[0];
   }
   if (pick === own) return { target: 'hermes', device: pick, online: true };
-  const link = links.find(l => l.kind === 'node' && l.source === pick);
-  if (!link) throw new Stop(409, `${pick} has no link`, { device: pick, online: false });
-  return { target: 'node', device: pick, online: link.online };
+  const mine = nodeLinks(pick);
+  if (!mine.length) throw new Stop(409, `${pick} has no link`, { device: pick, online: false });
+  return { target: 'node', device: pick, online: mine.some(l => l.online) };
 }
 
 /* ---------- the shared flow ---------- */
 
+// Hand-overs to Hermes that passed the cap check but whose command is not stored yet (createTask is async). They count as
+// open, so two calls at 49 open commands cannot both pass: the check and the reservation happen in one synchronous step.
+let reserved = 0;
 function openCount(now) {
   sweep(now);
-  return db.get("SELECT COUNT(*) AS n FROM commands WHERE status IN ('waiting', 'ready', 'sent')").n;
+  return db.get("SELECT COUNT(*) AS n FROM commands WHERE status IN ('waiting', 'ready', 'sent')").n + reserved;
 }
 
 async function run(kind, { caller, app: appId, name, args, device, formOk }, now) {
   const info = { risk: null, device: null, online: null };
   const toLog = (res, argsLog) => {
-    try {
-      writeAudit({ kind: kind === 'open' ? 'open' : 'act', caller, how: null, app: appId, name, risk: res.risk, device: res.device || null,
-        outcome: res.status, reason: res.reason, args: argsLog, ref: res.command, message: null }, now);
-    } catch (e) { console.error('zentrale: audit', e.message); }
+    writeAudit({ kind: kind === 'open' ? 'open' : 'act', caller, how: null, app: appId, name, risk: res.risk, device: res.device || null,
+      outcome: res.status, reason: res.reason, args: argsLog, ref: res.command, message: null }, now);
     if ((res.status === 'sent' || res.status === 'waiting') && (caller === 'kevin' || caller === 'lina')) countUsage(kind === 'open' ? 'open' : 'act', now);
     return res;
   };
@@ -148,27 +151,46 @@ async function run(kind, { caller, app: appId, name, args, device, formOk }, now
     if (openCount(now) >= MAX_OPEN) throw new Stop(429, 'too many open commands');
 
     const waits = kind === 'action' && (risk === 'outward' || risk === 'critical');
-    const made = createCommand({ app: app.id, kind: kind === 'open' ? 'open' : 'action', name, args: kind === 'open' ? {} : args, rev: app.rev, by: caller,
+    const logArgs = kind === 'open' ? {} : args;
+    const make = () => createCommand({ app: app.id, kind: kind === 'open' ? 'open' : 'action', name, args: logArgs, rev: app.rev, by: caller,
       risk, target: way.target, device: way.device, status: waits ? 'waiting' : 'ready' }, now);
-    let res = { status: 'sent', command: made.id, risk, device: way.device, online: way.online, task: null };
-    let code = 200;
-    if (waits) {
-      res = { ...res, status: 'waiting', approval: made.id }; code = 202;
-      if (caller !== 'kevin' && caller !== 'lina') {
+    if (way.target !== 'hermes' || waits) {
+      // The command, its log line and the counter are one transaction: all of them, or none.
+      const res = db.tx(() => {
+        const made = make();
+        const base = { status: 'sent', command: made.id, risk, device: way.device, online: way.online, task: null };
+        return toLog(waits ? answer(202, { ...base, status: 'waiting', approval: made.id }) : answer(200, base), logArgs);
+      });
+      if (waits && caller !== 'kevin' && caller !== 'lina') {
         const label = entry.label ? String(entry.label) : name;
         try {
           await notify(app.data === 'offen'
-            ? { title: `Approve: ${labelOf(app)} · ${label}`, body: entry.confirm ? String(entry.confirm) : label, url: '#/needs', priority: 4, kind: 'agent', ref: 'zc:' + made.id, feed: false }
-            : { title: `${labelOf(app)}: something needs you`, body: 'Open Needs you to decide.', url: '#/needs', priority: 4, kind: 'agent', ref: 'zc:' + made.id, feed: false });
+            ? { title: `Approve: ${labelOf(app)} · ${label}`, body: entry.confirm ? String(entry.confirm) : label, url: '#/needs', priority: 4, kind: 'agent', ref: 'zc:' + res.command, feed: false }
+            : { title: `${labelOf(app)}: something needs you`, body: 'Open Needs you to decide.', url: '#/needs', priority: 4, kind: 'agent', ref: 'zc:' + res.command, feed: false });
         } catch (e) { console.error('zentrale: notify', e.message); }
       }
+      return res;
     }
-    else if (way.target === 'hermes') {
-      const after = await dispatch(made.id, now);
-      if (after && after.taskId) res.task = after.taskId;
-      if (after && after.approvalId) { res = { ...res, status: 'waiting', approval: after.approvalId }; code = 202; }
-    }
-    return toLog(answer(code, res), args);
+    // Hermes, ready: the task comes from createTask, then the command, its move to sent, the log line and the counter
+    // are one transaction. The contract is read again right inside it, and if anything fails the task is withdrawn.
+    let made = null;
+    reserved++;                                  // no await between the cap check above and here
+    try {
+      const task = await makeTask({ app: app.id, name, args, rev: app.rev });
+      made = task;
+      const res = db.tx(() => {
+        const cmd = make();
+        const sent = commit(cmd, task, now);
+        const base = { status: 'sent', command: cmd.id, risk, device: way.device, online: way.online, task: task.id };
+        return toLog(sent.approvalId ? answer(202, { ...base, status: 'waiting', approval: sent.approvalId }) : answer(200, base), logArgs);
+      });
+      return res;
+    } catch (e) {
+      if (made) withdraw(made);
+      if (!(e instanceof HandOverError)) throw e;
+      console.error('zentrale: dispatch', e.message);
+      return toLog(answer(502, { status: 'refused', reason: 'could not hand this over to Hermes', ...info }), logArgs);
+    } finally { reserved--; }
   } catch (e) {
     if (!(e instanceof Stop)) throw e;
     return toLog(answer(e.code, { status: 'refused', reason: e.message, ...info }), args);
@@ -194,24 +216,84 @@ export async function openView({ caller, app, view, device } = {}, now = Date.no
   return run('open', { caller, app, name: view, args: {}, device, formOk }, now);
 }
 
-/** Hands a ready command for Hermes over as a server-op task. Returns the command; BEF-F1 calls it after Kevin's yes. */
+const handing = new Map();
+
+/** Hands a ready command for Hermes over as a server-op task. Returns the command; BEF-F1 calls it after Kevin's yes.
+    Two calls for one command share one hand-over; a failure is thrown and leaves the command ready. */
 export async function dispatch(id, now = Date.now()) {
+  if (handing.has(id)) return handing.get(id);   // claimed before the first await
+  const p = handOver(id, now);
+  handing.set(id, p);
+  try { return await p; } finally { handing.delete(id); }
+}
+
+class HandOverError extends Error {}
+
+/** Reads the contract again and makes the server-op task with createTask (so its approval is Hermes' own, as always).
+    Throws HandOverError when the contract is gone or changed, or when createTask refuses. Returns the task. */
+async function makeTask({ app: appId, name, args, rev }) {
+  let input;
+  try { input = taskInput({ app: appId, name, args, rev }); } catch (e) { throw new HandOverError(`dispatch: ${e.message}`); }
+  return serial(async () => {
+    const before = openApprovals(input.params);
+    try { return await createTask(input, 'zentrale'); } catch (e) {
+      dropOrphans(input.params, before);
+      throw new HandOverError(`dispatch: ${e.message}`);
+    }
+  });
+}
+
+// createTask stores a write verb's approval before the task row (and awaits its push in between). When the task row
+// then fails, nobody holds that approval. One createTask at a time from here, so what is new afterwards, matches the
+// verb and has no task is ours; it is rejected with decideApproval (D8), not left for Kevin to approve.
+let chain = Promise.resolve();
+const serial = fn => { const next = chain.then(fn); chain = next.catch(() => {}); return next; };
+const openApprovals = ({ verb, args }) => db.all("SELECT id FROM approvals WHERE source = 'lina' AND verb = ? AND args = ? AND status = 'pending'", verb, j.str(args)).map(r => r.id);
+function dropOrphans(params, before) {
+  for (const id of openApprovals(params)) {
+    if (before.includes(id) || db.get('SELECT 1 FROM agent_tasks WHERE approval_id = ?', id)) continue;
+    try { decideApproval(id, false, 'zentrale-withdrawn'); } catch (e) { console.error('zentrale: withdraw approval', e.message); }
+  }
+}
+
+/** What createTask gets for a command; throws when the command no longer matches the contract it was made for. */
+function taskInput({ app: appId, name, args, rev }) {
+  const app = appOf(appId);
+  // the command was made and approved for exactly this contract; a changed one never runs under the old yes
+  if (!app || app.rev !== rev) throw new Error(`the contract of ${appId} changed since this command was made`);
+  const entry = Array.isArray(app.actions) ? app.actions.find(x => x && x.id === name) : null;
+  if (!entry) throw new Error(`${appId}/${name} is no longer declared`);
+  const way = resolveForServer(entry, args);
+  const label = entry.label ? String(entry.label) : name;
+  return { kind: 'server-op', title: label, params: way, reason: entry.confirm ? String(entry.confirm) : label };
+}
+
+/** Synchronous, inside the caller's transaction: checks the contract once more, moves the command ready to sent, and
+    gives Kevin's yes to Hermes' own approval when the command carries it. Returns { approvalId } (open one or null). */
+function commit(cmd, task, now) {
+  try { taskInput(cmd); } catch (e) { throw new HandOverError(`dispatch: ${e.message}`); }
+  const hold = task.approvalId && !cmd.decidedBy;
+  if (!markSent(cmd.id, hold ? { taskId: task.id, approvalId: task.approvalId } : { taskId: task.id }, now)) {
+    throw new HandOverError(`dispatch: ${cmd.id} ended while its task was made`);
+  }
+  if (task.approvalId && cmd.decidedBy) decideApproval(task.approvalId, true, cmd.decidedBy);
+  return { approvalId: hold ? task.approvalId : null };
+}
+
+/** The transaction did not commit: the task made for it is withdrawn (cancelTask also rejects its approval). */
+function withdraw(task) {
+  try { cancelTask(task.id); } catch (e) { console.error('zentrale: withdraw', e.message); }
+}
+
+async function handOver(id, now) {
   const cmd = getCommand(id, now);
   if (!cmd || cmd.status !== 'ready' || cmd.target !== 'hermes') return cmd;
-  const app = appOf(cmd.app);
-  const entry = app && Array.isArray(app.actions) ? app.actions.find(x => x && x.id === cmd.name) : null;
-  if (!entry) return cmd;
-  let way;
-  try { way = resolveForServer(entry, cmd.args); } catch { return cmd; }
-  const label = entry.label ? String(entry.label) : cmd.name;
-  let task;
+  const task = await makeTask(cmd);
   try {
-    task = await createTask({ kind: 'server-op', title: label, params: way, reason: entry.confirm ? String(entry.confirm) : label }, 'zentrale');
-  } catch (e) { console.error('zentrale: dispatch', e.message); return cmd; }
-  if (!task.approvalId) markSent(id, { taskId: task.id }, now);
-  else if (cmd.decidedBy) {
-    markSent(id, { taskId: task.id }, now);
-    try { decideApproval(task.approvalId, true, cmd.decidedBy); } catch (e) { console.error('zentrale: approval', e.message); }
-  } else markSent(id, { taskId: task.id, approvalId: task.approvalId }, now);
+    db.tx(() => { commit(getCommand(id, now) || cmd, task, now); });
+  } catch (e) {
+    withdraw(task);
+    throw e instanceof HandOverError ? e : new HandOverError(`dispatch: ${e.message}`);
+  }
   return getCommand(id, now);
 }
