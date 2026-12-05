@@ -326,12 +326,12 @@ test('BEF L1 B1: a refused act is logged as failed, the model still gets the ans
 
 test('BEF L1 B2: a view named in the catalog goes to open_view, not to a local page', async () => {
   setSetting('lina', { people: [], quick: true, instant: true });
-  script.push(() => [{ type: 'tool_use', id: 'tu_1', name: 'open_view', input: { app: 'shop-app', view: 'board' } }]);
-  script.push(say('Opened.'));
+  // a plain "open <app> <view>" is an instant command (STI T1, D17): open_view without the model, no local page
   const before = count('commands');
   const r = await turn('Open the Shop App Board');
   assert.deepEqual(r.ui || [], []);
-  assert.equal(modelCalls().length >= 1, true);
+  assert.equal(r.instant, true);
+  assert.equal(modelCalls().length, 0);
   assert.equal(count('commands'), before + 1);
   assert.equal(db.get('SELECT name FROM commands ORDER BY created_at DESC, rowid DESC LIMIT 1').name, 'board');
   // a plain page still opens without the model

@@ -8,6 +8,10 @@ import { listOpenTodos } from '../routes/todos.js';
 import { localDate, localTime, addDays } from '../lib/time.js';
 import { lageBrief } from '../zentrale/lage.js';
 import { sayLage } from '../zentrale/say.js';
+import { zentraleRegistry, labelOf } from '../zentrale/registry.js';
+import { mayOpen } from '../zentrale/grants.js';
+import { waitingList } from '../zentrale/waiting.js';
+import { deviceIn, whereName, targetFor, currentSpeaker } from '../zentrale/speaker.js';
 
 /* ---------- small helpers ---------- */
 
@@ -354,6 +358,70 @@ function planEdit(text, today, world, lang) {
   };
 }
 
+/* ---------- open a view, show what waits (plan STI, D15, D16) ---------- */
+
+const OPEN_RE = /^(öffne|öffnen|öffnest|mach\s+auf|zeig(?:e)?(?:\s+mir)?|open|show(?:\s+me)?|bring\s+up)\s+(.+)$/iu;
+const OPEN_DE = /^(?:öffne|öffnen|öffnest|mach|zeig|zeige)/iu;
+const LEAD_WORDS = new Set(['die', 'den', 'das', 'der', 'the', 'my', 'mein', 'meine', 'meinen']);
+const flat = s => String(s).toLowerCase().normalize('NFC').split(/[^\p{L}\p{N}]+/u).filter(Boolean).join(' ');
+const sentence = (lang, label, where) => (lang === 'de'
+  ? `Ich öffne ${label}${where ? ' auf ' + where : ''}.` : `Opening ${label}${where ? ' on ' + where : ''}.`);
+
+/* "open the Schnittliste (on the PC)": one open_view call. Plan | null (the model asks) | undefined (not mine). */
+function planOpen(text, world) {
+  if (!world || !Array.isArray(world.views) || !world.views.length) return undefined;
+  const m = OPEN_RE.exec(text);
+  if (!m) return undefined;
+  const lang = OPEN_DE.test(m[1]) ? 'de' : 'en';
+  const at = deviceIn(m[2], world.devices);
+  const words = at.rest.split(/\s+/).filter(Boolean);
+  while (words.length && LEAD_WORDS.has(words[0].toLowerCase())) words.shift();
+  const said = flat(words.join(' '));
+  if (!said) return undefined;
+  const hits = world.views.filter(v => v && [v.label, v.appLabel + ' ' + v.label, v.view, v.app + ' ' + v.view].some(c => flat(c) === said));
+  if (hits.length !== 1) return undefined;
+  const v = hits[0];
+  if (at.said && !at.device) return null;                       // a computer he named that is not known: the model asks
+  const target = at.device || targetFor(v.on, world.speaker);
+  const input = { app: v.app, view: v.view, ...(target ? { device: target } : {}) };
+  const expect = sentence(lang, v.label, target && whereName(target, lang, world.devices));
+  const after = results => {
+    const r = results && results[0] && results[0].result;
+    if (r && r.status === 'sent') {
+      const dev = r.device || null;
+      if (r.online === false) {
+        const w = dev ? whereName(dev, lang, world.devices).replace(/^dem /, 'der ') : v.label;   // "dem PC" → "Der PC"
+        return lang === 'de' ? `${cap(w)} ist aus; es öffnet sich, wenn er in 10 Minuten wieder da ist.` : `${cap(w)} is off; it opens if it is back within 10 minutes.`;
+      }
+      return sentence(lang, v.label, dev && whereName(dev, lang, world.devices));
+    }
+    if (r && r.status === 'refused') return (lang === 'de' ? 'Das hat nicht geklappt: ' : 'That didn’t work: ') + r.reason;
+    return expect;
+  };
+  return { lang, kind: 'open_view', calls: [{ name: 'open_view', input }], expect, after };
+}
+
+const WAIT_DE = [full('zeig(?:e)?(?:\\s+mir)?\\s+was\\s+wartet'), full('was\\s+wartet(?:\\s+auf\\s+mich)?'), full('was\\s+muss\\s+ich\\s+entscheiden'),
+  full('zeig(?:e)?(?:\\s+mir)?\\s+needs\\s+you'), full('öffne\\s+needs\\s+you')];
+const WAIT_EN = [full('(?:show\\s+me\\s+)?what(?:\'s|\\s+is)\\s+waiting(?:\\s+for\\s+me)?'), full('what\\s+needs\\s+me'),
+  full('show\\s+(?:me\\s+)?needs\\s+you'), full('open\\s+needs\\s+you')];
+
+/* "show what's waiting": opens Needs you and says how many things wait and the newest three. Titles are data (D3). */
+function planWaiting(text, world) {
+  if (!world || world.waiting === undefined) return undefined;
+  const t = text.replace(/[‘’ʼ]/g, "'");
+  const lang = WAIT_DE.some(r => r.test(t)) ? 'de' : WAIT_EN.some(r => r.test(t)) ? 'en' : null;
+  if (!lang) return undefined;
+  const w = world.waiting;
+  if (!w || !Array.isArray(w.items)) return null;
+  const n = w.items.length;
+  const titles = w.items.slice(0, 3).map(i => String((i && i.title) || '').slice(0, 60)).filter(Boolean);
+  const list = titles.length ? ': ' + sayList(titles, lang) : '';
+  const say = !n ? (lang === 'de' ? 'Nichts wartet auf dich.' : 'Nothing needs you.')
+    : lang === 'de' ? `${n} ${plural(n, 'Sache wartet', 'Sachen warten')} auf dich${list}.` : `${n} ${plural(n, 'thing needs', 'things need')} you${list}.`;
+  return { lang, kind: 'waiting', calls: [{ name: 'open_page', input: { page: 'needs' } }], expect: say, done: say };
+}
+
 const FLUFF = /^(?:(?:hey|hi|hoi|hallo|okay|ok|l(?:i|ee|e|ea|y)n+a|please|bitte|can you|could you|would you|kannst du|könntest du|kannst du mir|würdest du)[\s,]+)+/iu;
 
 /**
@@ -361,6 +429,8 @@ const FLUFF = /^(?:(?:hey|hi|hoi|hallo|okay|ok|l(?:i|ee|e|ea|y)n+a|please|bitte|
  * world = {todos:[{id,title,due,priority}], events:[{id,kind,title,from,to,time,endTime,allDay}]}.
  * No calls: reply is the whole answer. With calls: done is said when they went through, ask when something waits for
  * his OK, expect is the sentence worth speaking while the calls still run (nothing else could come out of them).
+ * Two more kinds (plan STI): 'open_view' ("open the Schnittliste on the PC"; `after(results)` says what the run did: sent,
+ * the computer is off, refused) and 'waiting' ("show what's waiting": opens Needs you, says how many things wait).
  */
 export function planCommand(heard, world, now = new Date()) {
   const raw = String(heard || '').trim();
@@ -386,6 +456,10 @@ export function planCommand(heard, world, now = new Date()) {
         try { return sayLage(lageBrief(Date.now()), lageLang, now.getTime()); } catch (e) { console.error('templates: lage', e.message); return say; }
       } };
   }
+  const open = planOpen(text, world);
+  if (open !== undefined) return open;
+  const waiting = planWaiting(text, world);
+  if (waiting !== undefined) return waiting;
   if (OVERVIEW.some(r => r.test(text)) || (TASKS_ASK.test(text) && !ADD_LEAD.test(text) && !DEL.test(text))) return overview(text.toLowerCase(), world, today, lang);
   const plan = ADD_LEAD.test(text) ? planAdd(text, today, nowTime, world, lang) : planEdit(text, today, world, lang);
   if (plan && !plan.reply && !plan.done && !plan.ask) return null;
@@ -408,5 +482,23 @@ export function loadWorld(now = new Date()) {
   });
   let lage = null;
   try { lage = lageBrief(now.getTime()); } catch (e) { console.error('templates: lage', e.message); }
-  return { todos, events, lage };
+  let views = [], devices = [];
+  try {
+    const reg = zentraleRegistry();
+    devices = Array.isArray(reg.devices) ? reg.devices : [];
+    const names = devices.filter(d => d && d.status === 'active' && typeof d.name === 'string').map(d => d.name);
+    const some = x => (Array.isArray(x) && x.length ? x : null);
+    for (const app of Array.isArray(reg.apps) ? reg.apps : []) {
+      if (!app || !app.id) continue;
+      for (const view of Array.isArray(app.views) ? app.views : []) {
+        if (!view || !view.id || !mayOpen('lina', app.id, view.id).allowed) continue;
+        views.push({ app: app.id, appLabel: labelOf(app), view: view.id, label: view.label || view.id, on: some(view.on) || some(app.on) || names });
+      }
+    }
+  } catch (e) { console.error('templates: registry', e.message); views = []; devices = []; }
+  return {
+    todos, events, lage, views, devices, speaker: currentSpeaker(),
+    // read only when a sentence asks for it
+    get waiting() { try { return waitingList(now.getTime()); } catch (e) { console.error('templates: waiting', e.message); return null; } }
+  };
 }
