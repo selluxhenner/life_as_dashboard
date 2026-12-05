@@ -49,7 +49,7 @@ globalThis.fetch = async (url, opts = {}) => {
     }
     const next = script.shift();
     assert.ok(next, 'unexpected extra model call');
-    const content = next(body);
+    const content = await next(body);                    // a script step may take its time (a slow lookup)
     return sse(body.model, content, content.some(b => b.type === 'tool_use') ? 'tool_use' : 'end_turn');
   }
   if (u.endsWith('/v1/audio/transcriptions')) return (sttCalls++, new Response(JSON.stringify({ text: heard }), { headers: { 'content-type': 'application/json' } }));
@@ -505,4 +505,107 @@ test('Lina: "öffne mir den Kalender" opens a page without the model; mixed requ
     'zeig mir die Worldview': 'world', 'öffne mir Settings': 'settings', 'open my calendar': 'calendar', 'zurück': 'lina' };
   for (const [t, page] of Object.entries(cases)) assert.equal(pageFor(t), page, t);
   for (const t of ['öffne die Captures und sortiere sie', 'was steht im Kalender', 'add milk to my list']) assert.equal(pageFor(t), null, t);
+});
+
+/* ---------- streamed turns: she speaks while she is still writing ---------- */
+const streamTurn = async (text, query = '') => {
+  heard = text;
+  const res = await app.fetch(new Request('http://test.local/api/voice/turn/stream' + query, {
+    method: 'POST', headers: { Authorization: 'Bearer test-master-token', 'Content-Type': 'audio/wav' }, body: new Uint8Array(8000)
+  }));
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /ndjson/);
+  return (await res.text()).split('\n').filter(Boolean).map(l => JSON.parse(l));
+};
+
+test('streamed turn: the first sentence comes alone and voiced, the rest follows in order, then the result', async () => {
+  const { sentenceCutter } = await import('../src/voice/lina.js');
+  const pieces = [];
+  const cut = sentenceCutter(p => pieces.push(p));
+  for (const d of ['Sure. ', 'You have three ', 'meetings tomorrow. The first is at nine with Anna. ', 'Then lunch.', ' Shall I move it?']) cut.push(d);
+  cut.flush();
+  // "Sure." alone is too short to voice on its own; later pieces gather sentences to about 60 characters
+  assert.deepEqual(pieces, ['Sure. You have three meetings tomorrow.', 'The first is at nine with Anna. Then lunch. Shall I move it?']);
+  const list = [];
+  const cutList = sentenceCutter(p => list.push(p));
+  cutList.push('Your todos for today:\nMilk\nBread\nEggs\nCall the dentist about Friday.\n');
+  cutList.flush();
+  assert.deepEqual(list, ['Your todos for today:', 'Milk\nBread\nEggs\nCall the dentist about Friday.']);   // a list is not one voice per line
+
+  const tomorrow = addDays(localDate(), 1);
+  script.push(() => [
+    { type: 'text', text: 'Added “Oat milk” for tomorrow. And I put the dentist at three, as you said earlier today.' },
+    { type: 'tool_use', id: 'tu_s1', name: 'create_todo', input: { title: 'Oat milk', due: tomorrow } }
+  ]);
+  const ev = await streamTurn('Hey Lina, add oat milk for tomorrow', '?wake=1');
+  assert.deepEqual(ev.map(e => e.type), ['heard', 'say', 'say', 'tool', 'done']);   // all she wrote is said before the tools run
+  assert.equal(ev[0].heard, 'add oat milk for tomorrow');
+  const says = ev.filter(e => e.type === 'say');
+  assert.deepEqual(says.map(s => [s.seq, s.text, s.lang]), [[0, 'Added “Oat milk” for tomorrow.', 'en'], [1, 'And I put the dentist at three, as you said earlier today.', 'en']]);
+  for (const s of says) assert.equal(Buffer.from(s.audio, 'base64').toString(), 'ID3-lina');
+  assert.equal(tts.length, 2);                                           // one voice per piece, Flash
+  assert.ok(tts.every(t => t.body.model_id === 'eleven_flash_v2_5'));
+  const done = ev.at(-1);
+  assert.equal(done.reply, says.map(s => s.text).join(' '));
+  assert.equal(done.audio, null);                                        // the voice went with the pieces
+  assert.deepEqual(done.tools.map(t => t.name), ['create_todo']);
+  assert.ok(db.get("SELECT * FROM todos WHERE title = 'Oat milk' AND due = ?", tomorrow));
+});
+
+test('streamed turn: a slow lookup gets a short filler first, unless fillers are off', async () => {
+  const { FILLERS, FILLER_MS } = await import('../src/voice/lina.js');
+  const slow = () => new Promise(r => setTimeout(() => r([{ type: 'text', text: 'Morgen hast du um neun das Training.' }]), FILLER_MS + 250));
+  script.push(slow);
+  let ev = await streamTurn('Hey Lina, was habe ich morgen');
+  let says = ev.filter(e => e.type === 'say');
+  assert.equal(says.length, 2);
+  assert.ok(FILLERS.de.includes(says[0].text), says[0].text);           // in his language
+  assert.equal(says[0].lang, 'de');
+  assert.equal(says[1].text, 'Morgen hast du um neun das Training.');
+  assert.equal(ev.at(-1).reply, 'Morgen hast du um neun das Training.');  // the filler is not part of her answer
+
+  // a line before a lookup is said before it, and then no filler: she is already talking
+  script.push(() => [{ type: 'text', text: 'Ich schau in deine Mails.' }, { type: 'tool_use', id: 'tu_f1', name: 'list_todos', input: {} }]);
+  script.push(() => new Promise(r => setTimeout(() => r([{ type: 'text', text: 'Nichts Neues von Anna.' }]), FILLER_MS + 250)));
+  ev = await streamTurn('Hey Lina, hat Anna geschrieben');
+  assert.deepEqual(ev.filter(e => e.type === 'say').map(e => e.text), ['Ich schau in deine Mails.', 'Nichts Neues von Anna.']);
+  // a short line that already ends in a line break is said before the lookup too
+  script.push(() => [{ type: 'text', text: 'Moment.\n' }, { type: 'tool_use', id: 'tu_f2', name: 'list_todos', input: {} }]);
+  script.push(() => [{ type: 'text', text: 'Drei Aufgaben sind offen.' }]);
+  const ev2 = await streamTurn('Hey Lina, was ist offen');
+  assert.deepEqual(ev2.filter(e => e.type !== 'heard' && e.type !== 'done').map(e => e.type === 'say' ? e.text : e.type),
+    ['Moment.', 'tool', 'Drei Aufgaben sind offen.']);
+  assert.deepEqual(ev.filter(e => e.type !== 'heard' && e.type !== 'done').map(e => e.type === 'say' ? e.text : e.type),
+    ['Ich schau in deine Mails.', 'tool', 'Nichts Neues von Anna.']);
+
+  setSetting('lina', { people: [], quick: true, instant: false, fillers: false });
+  script.push(slow);
+  ev = await streamTurn('Hey Lina, was habe ich morgen');
+  says = ev.filter(e => e.type === 'say');
+  assert.deepEqual(says.map(s => s.text), ['Morgen hast du um neun das Training.']);
+});
+
+test('streamed turn: answers without the model come as one piece; a closing thanks says nothing; cut=1 tells her she was interrupted', async () => {
+  let ev = await streamTurn('danke, das wärs');
+  assert.deepEqual(ev.map(e => e.type), ['heard', 'done']);
+  assert.equal(ev.at(-1).end, true);
+
+  setSetting('lina', { people: [], quick: true, instant: true });
+  ev = await streamTurn('Hey Lina, add task buy bread');
+  const says = ev.filter(e => e.type === 'say');
+  assert.equal(says.length, 1);
+  assert.equal(says[0].text, ev.at(-1).reply);
+  assert.ok(says[0].audio);
+  assert.equal(modelCalls().length, 0);
+
+  setSetting('lina', { people: [], quick: true, instant: false });
+  script.push(() => [{ type: 'text', text: 'Okay, the second one is at four.' }]);
+  await streamTurn('the second one', '?cut=1');
+  assert.match(systemText(modelCalls().at(-1)), /talked over your last answer/);
+
+  // a prepared turn the server forgot is still a 409 before anything is streamed
+  const res = await app.fetch(new Request('http://test.local/api/voice/turn/stream?prepared=prep_gone', {
+    method: 'POST', headers: { Authorization: 'Bearer test-master-token', 'Content-Type': 'audio/wav' }
+  }));
+  assert.equal(res.status, 409);
 });

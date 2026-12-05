@@ -1,7 +1,8 @@
 // Talk to Lina (the agent) from anywhere, hands-free like the phone: tap once, then just talk. She notices when you
 // stop (voice/mic.js), answers in the same natural voice and listens again, until you say nothing for a few seconds or
-// close the bar. Each turn is one request (/api/voice/turn: speech-to-text, Claude with all of the agent's tools,
-// the voice). She starts before you're done: your words are transcribed live while you talk (voice/live.js), and at your
+// close the bar. Each turn is one streamed request (/api/voice/turn/stream: speech-to-text, Claude with all of the
+// agent's tools, the voice): she speaks her first sentence while she is still writing the rest, and when you talk over
+// her she stops at once and listens (barge-in); if that was only a cough, she goes on where she was. She starts before you're done: your words are transcribed live while you talk (voice/live.js), and at your
 // first short pause they go up (prepareText; without live transcription the recording, prepareTurn), so the server
 // already plans and voices the likely answer while the app waits to be sure you stopped.
 // context = what Kevin just heard ('briefing' | 'world'), so "tell me more about the second one" makes sense to the agent.
@@ -9,10 +10,10 @@ import { notify } from '../core/store.js';
 import { apiConfig } from '../core/api.js';
 import { toast, tick } from '../core/fx.js';
 import { runSync } from '../core/sync.js';
-import { speak, stopSpeaking } from './tts.js';
+import { speak, stopSpeaking, speakingWhat } from './tts.js';
 import { canRecord } from './stt.js';
 import { openMic, record, watchBarge } from './mic.js';
-import { voiceTurn, prepareTurn, prepareText, preparedFinished, preparedVoice, warmLina } from './turn.js';
+import { voiceTurnStream, prepareTurn, prepareText, preparedFinished, preparedVoice, warmLina } from './turn.js';
 import { openLive } from './live.js';
 import { chatConversationId, logVoiceExchange, sendToAgent } from '../views/assistant.js';
 import { state } from '../core/store.js';
@@ -135,6 +136,61 @@ function say(text, lang, audio) {
   });
 }
 
+/* Her answer as it comes in: pieces with their voice ({text, lang, audio}), played one after the other. One barge-in
+   watch for the whole answer, armed when her voice starts (it learns her echo from her first syllable), so there is
+   no blind moment between sentences (or during a lookup between two of them). His voice or a tap ends it; what she
+   had not said yet is kept in `left`, and pieces that still come in follow it, or go to `forward` (the answer that
+   picks up where she was, when his cut-in was only a cough). asked: she said a question in full, so he heard it;
+   whole: he heard all of it (no cut-in, no tap, nothing blocked). */
+function answer(my) {
+  const queue = [], c0 = cuts;
+  let wake = null, ended = false, current = null, unwatch = null;
+  const kick = () => { const w = wake; wake = null; w?.(); };
+  const a = {
+    said: [], left: [], cut: false, heard: true, forward: null, prior: null,
+    get asked() { return a.said.some(t => /\?["”’)]*$/.test(t)) || !!(a.prior && a.prior.asked); },
+    get whole() { return !a.cut && cuts === c0 && a.heard && ended && !queue.length; },
+    add(piece) {
+      if (!piece || !piece.text) return;
+      if (!a.cut) { queue.push(piece); kick(); } else if (a.forward) a.forward.add(piece); else a.left.push(piece);
+    },
+    end() { ended = true; kick(); },
+    async play() {
+      try {
+        while (my === run && !a.cut && cuts === c0) {
+          if (!queue.length) {
+            if (ended) break;
+            if (a.said.length && talk.state === 'speaking') set({ state: 'thinking' });   // a lookup between two sentences
+            await new Promise(r => { wake = r; });
+            continue;
+          }
+          current = queue.shift();
+          if (!unwatch && mic && bargeOn()) unwatch = watchBarge(mic, pre => {
+            barged = pre; a.cut = true; a.left = [current, ...queue.splice(0)].filter(Boolean);
+            tick('open'); stopSpeaking(); endSpeech && endSpeech();
+            kick();                                                   // also when he talks during a lookup: listen now
+          });
+          set({ state: 'speaking', reply: [...a.said, current.text].join(' ') });
+          const piece = current;
+          const ok = await new Promise(done => {
+            // something else took the voice (a Listen button): her piece is over, never wait for it forever
+            const watch = setInterval(() => { if (speakingWhat() !== 'talk' && endSpeech) endSpeech(); }, 250);
+            const over = v => { clearInterval(watch); endSpeech = null; done(v); };
+            endSpeech = () => over(true);
+            speak(piece.text, () => endSpeech && endSpeech(), { what: 'talk', lang: piece.lang, audioData: piece.audio || undefined,
+              onBlocked: () => over(false) });
+          });
+          if (!ok) { a.heard = false; break; }
+          if (!a.cut && cuts === c0) a.said.push(piece.text);     // a tap stopped it: not heard in full
+          current = null;
+        }
+      } finally { unwatch?.(); }
+      return a;
+    }
+  };
+  return a;
+}
+
 function closeMic() {
   if (!mic) return;
   if (mic.stop) mic.stop();
@@ -165,6 +221,12 @@ async function converse(context, { followUp = false } = {}) {
     live = l; early.forEach(a => l.send(a)); early = null;
   });
   let last = {};                                                  // shown after the conversation ends
+  let cutOff = null, prevDone = null;                             // the answer he cut into, and when its turn is saved
+  // What she asks yes/no about counts only once he heard the question: the answer he cut off before it doesn't.
+  const settle = (handled, a) => handled.then(r => {
+    if (my === run && r) awaiting = { ids: a.asked || a.whole ? (r.awaiting || []).map(x => x.id).join(',') : '', at: Date.now() };
+    return r;
+  }, () => null);
   try {
     for (let turn = 0; turn < MAX_TURNS && my === run; turn++) {
       tick('open');
@@ -172,7 +234,7 @@ async function converse(context, { followUp = false } = {}) {
       live?.reset();
       // think ahead while we make sure he's done; the server also says whether the sentence was finished, and
       // ahead is the answer it expects if this pause is the end, with its voice (spoken the moment he stops)
-      let prep = null, done = null, ahead = null;
+      let prep = null, done = null, ahead = null, pauses = 0;
       const preroll = barged; barged = null;
       const wav = await record(mic, {
         waitMs: turn || followUp ? NEXT_WAIT : FIRST_WAIT,
@@ -181,55 +243,90 @@ async function converse(context, { followUp = false } = {}) {
         onPause: soFar => {
           done = null;
           if (live && live.ok) {                                  // the words are already there: send them, not audio
-            const p = live.commit().then(text => (text ? prepareText(text) : null));
-            const mine = prep = p.then(x => x && x.id);
-            p.then(x => {
-              if (prep !== mine) return;
-              done = x ? x.finished : true;
-              if (x && x.finished && x.say) ahead = { id: x.id, text: x.say, lang: x.lang, heard: x.heard, audio: preparedVoice(x.id) };
-            });
+            const pz = ++pauses;
+            const go = words => {
+              const p = Promise.resolve(words).then(text => (text ? prepareText(text) : null));
+              const mine = prep = p.then(x => x && x.id);
+              p.then(x => {
+                if (prep !== mine) return;
+                done = x ? x.finished : true;
+                if (x && x.finished && x.say) ahead = { id: x.id, text: x.say, lang: x.lang, heard: x.heard, audio: preparedVoice(x.id) };
+              });
+            };
+            // the words so far go up at once, so the verdict "he's done" doesn't wait for the transcription to settle;
+            // the settled words follow when they differ, and the turn goes up with those
+            const quick = live.text();
+            if (!quick) { go(live.commit()); return; }
+            go(quick);
+            live.commit().then(text => { if (pz === pauses && prep && (text || '') !== quick) go(text); });
             return;
           }
           const p = prep = prepareTurn(soFar);
           p.then(id => (id ? preparedFinished(id) : true)).then(f => { if (prep === p) done = f; });
         },
-        onResume: () => { prep = null; done = null; ahead = null; },   // he went on: what was sent is out of date
+        onResume: () => { pauses++; prep = null; done = null; ahead = null; },   // he went on: what was sent is out of date
         finished: () => (prep ? done : true)
       });
       if (my !== run) return;
       if (!wav) { if (!turn && !followUp) toast('Didn’t catch that. Tap and try again.', 'amber'); break; }
+      // he cut in, but it was only noise (a cough, a door): no words came, so she goes on where she was
+      if (preroll && cutOff && live && live.ok && !live.text().trim() && !(await live.commit()).trim()) {
+        if (my !== run) return;
+        const a = answer(my);
+        cutOff.a.left.splice(0).forEach(piece => a.add(piece));
+        cutOff.a.forward = a;                                     // what the turn still sends goes on in this answer
+        a.prior = cutOff.a;                                       // a question he heard before the cough still counts
+        cutOff.handled.catch(() => {}).finally(() => a.end());
+        const { handled } = cutOff;
+        await a.play();
+        if (my !== run) return;
+        cutOff = a.cut ? { a, handled } : null;
+        if (a.cut) prevDone = settle(handled, a);                 // a question heard in this part still counts
+        else await settle(handled, a);
+        continue;
+      }
+      cutOff = null;
+      if (prevDone) { await prevDone; prevDone = null; if (my !== run) return; }   // the answer he talked over is saved first
       set({ state: 'thinking', tools: [] });
-      const opts = { type: 'audio/wav', conversationId: chatConversationId(), context, awaiting: Date.now() - awaiting.at < 10 * 60000 ? awaiting.ids : '' };
+      const opts = { type: 'audio/wav', conversationId: chatConversationId(), context, awaiting: Date.now() - awaiting.at < 10 * 60000 ? awaiting.ids : '', cut: !!preroll };
       const id = prep ? await prep : null;
       // "Zack, zack": the expected answer is already voiced, so she says it now while the turn saves the change
       const said = ahead && ahead.id === id ? await Promise.race([ahead.audio, new Promise(r => setTimeout(() => r(null), 1500))]) : null;   // never later than the turn, which waits for the same voice
-      const pending = voiceTurn(wav, { ...opts, prepared: id });
-      pending.catch(() => {});
-      if (said) {
-        last = { heard: ahead.heard, reply: ahead.text };
-        set({ state: 'speaking', ...last });
-        await say(ahead.text, ahead.lang, said);
-        if (my !== run) return;
-      }
+      const a = answer(my);
+      if (said) { last = { heard: ahead.heard, reply: ahead.text }; set({ heard: ahead.heard }); a.add({ text: ahead.text, lang: ahead.lang, audio: said }); }
+      const playing = a.play();
+      const pending = voiceTurnStream(wav, { ...opts, prepared: id }, {
+        onHeard: heard => { if (my === run) set({ heard }); },
+        onTool: name => { if (my === run && !talk.tools.includes(name)) set({ tools: [...talk.tools, name] }); },
+        onSay: piece => { if (!(said && piece.text === ahead.text)) a.add(piece); }   // what she said ahead is not said twice
+      });
+      const handled = pending.then(r => {
+        if (my !== run) return r;
+        logVoiceExchange(r);
+        if (r.tools && r.tools.length) set({ tools: r.tools.map(t => t.name) });
+        if (r.ui && r.ui.length) runUiActions(r.ui, { explain: !r.reply });   // she opens a page or sorts captures; with no answer of her own she explains the page
+        if (r.tools && r.tools.length) runSync();                    // what she changed shows up right away
+        return r;
+      });
+      handled.catch(() => {}).finally(() => a.end());
+      await playing;
+      if (my !== run) return;
+      // he talks over her: listen to him right away; the rest of this turn (what she changed) lands meanwhile
+      if (a.cut) { cutOff = { a, handled }; prevDone = settle(handled, a); continue; }
       let r;
-      try { r = await pending; }
+      try { r = await handled; }
       catch (e) { if (my === run) toast(e.message, 'flare'); break; }
       if (my !== run) return;
-      logVoiceExchange(r);
-      if (r.tools && r.tools.length) set({ tools: r.tools.map(t => t.name) });
-      if (r.ui && r.ui.length) runUiActions(r.ui, { explain: !r.reply });   // she opens a page or sorts captures; with no answer of her own she explains the page
-      if (r.tools && r.tools.length) runSync();                    // what she changed shows up right away
-      awaiting = { ids: (r.awaiting || []).map(a => a.id).join(','), at: Date.now() };
-      if (said) {
-        if (r.reply === ahead.text || barged) continue;           // it went as she said, or he cut in: listen again
-        set({ state: 'thinking' });                               // it didn't (a calendar error …): say what happened
-      }
+      await settle(handled, a);
       if (r.end) break;                                         // a closing "thanks" (the server decides): back to rest, nothing said
-      if (!r.heard) { if (!turn && !followUp) toast('Didn’t catch that. Tap and try again.', 'amber'); break; }
+      if (!r.heard) {
+        if (preroll) continue;                                  // his cut-in had no words after all: keep listening
+        if (!turn && !followUp) toast('Didn’t catch that. Tap and try again.', 'amber');
+        break;
+      }
       if (!r.reply) { set({ heard: r.heard }); continue; }
-      last = { heard: r.heard, reply: r.reply };
-      set({ state: 'speaking', ...last });
-      await say(r.reply, r.lang, r.audio);
+      last = { heard: r.heard, reply: a.said.join(' ') || r.reply };
+      set(last);
     }
   } finally {
     live?.close(); early = null;
