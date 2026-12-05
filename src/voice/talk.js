@@ -147,8 +147,8 @@ function answer(my) {
   let wake = null, ended = false, current = null, unwatch = null;
   const kick = () => { const w = wake; wake = null; w?.(); };
   const a = {
-    said: [], left: [], cut: false, heard: true, forward: null,
-    get asked() { return a.said.some(t => /\?["”’)]*$/.test(t)); },
+    said: [], left: [], cut: false, heard: true, forward: null, prior: null,
+    get asked() { return a.said.some(t => /\?["”’)]*$/.test(t)) || !!(a.prior && a.prior.asked); },
     get whole() { return !a.cut && cuts === c0 && a.heard && ended && !queue.length; },
     add(piece) {
       if (!piece || !piece.text) return;
@@ -275,6 +275,7 @@ async function converse(context, { followUp = false } = {}) {
         const a = answer(my);
         cutOff.a.left.splice(0).forEach(piece => a.add(piece));
         cutOff.a.forward = a;                                     // what the turn still sends goes on in this answer
+        a.prior = cutOff.a;                                       // a question he heard before the cough still counts
         cutOff.handled.catch(() => {}).finally(() => a.end());
         const { handled } = cutOff;
         await a.play();

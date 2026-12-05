@@ -568,6 +568,13 @@ test('streamed turn: a slow lookup gets a short filler first, unless fillers are
   script.push(() => [{ type: 'text', text: 'Ich schau in deine Mails.' }, { type: 'tool_use', id: 'tu_f1', name: 'list_todos', input: {} }]);
   script.push(() => new Promise(r => setTimeout(() => r([{ type: 'text', text: 'Nichts Neues von Anna.' }]), FILLER_MS + 250)));
   ev = await streamTurn('Hey Lina, hat Anna geschrieben');
+  assert.deepEqual(ev.filter(e => e.type === 'say').map(e => e.text), ['Ich schau in deine Mails.', 'Nichts Neues von Anna.']);
+  // a short line that already ends in a line break is said before the lookup too
+  script.push(() => [{ type: 'text', text: 'Moment.\n' }, { type: 'tool_use', id: 'tu_f2', name: 'list_todos', input: {} }]);
+  script.push(() => [{ type: 'text', text: 'Drei Aufgaben sind offen.' }]);
+  const ev2 = await streamTurn('Hey Lina, was ist offen');
+  assert.deepEqual(ev2.filter(e => e.type !== 'heard' && e.type !== 'done').map(e => e.type === 'say' ? e.text : e.type),
+    ['Moment.', 'tool', 'Drei Aufgaben sind offen.']);
   assert.deepEqual(ev.filter(e => e.type !== 'heard' && e.type !== 'done').map(e => e.type === 'say' ? e.text : e.type),
     ['Ich schau in deine Mails.', 'tool', 'Nichts Neues von Anna.']);
 

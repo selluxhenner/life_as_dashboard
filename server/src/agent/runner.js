@@ -197,7 +197,11 @@ export async function runAgent({ message, conversationId, trigger = 'chat', allo
       const uses = msg.content.filter(b => b.type === 'tool_use');
       if (msg.stop_reason !== 'tool_use' || !uses.length) break;
       // what it said before the tools ends here (step: a voice can say it now, while they run)
-      if (finalText && !finalText.endsWith('\n')) { finalText += '\n'; onEvent?.({ type: 'text', text: '\n', step: true }); }
+      if (finalText) {
+        const nl = !finalText.endsWith('\n');
+        if (nl) finalText += '\n';
+        onEvent?.({ type: 'text', text: nl ? '\n' : '', step: true });
+      }
       const results = [], outcomes = [];
       for (const u of uses) {
         const r = await runTool(u.name, u.input, ctx);
