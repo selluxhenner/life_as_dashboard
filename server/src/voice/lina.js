@@ -16,6 +16,7 @@ import { getTask } from '../routes/tasks.js';
 import { decideApproval } from '../routes/approvals.js';
 import { workbenchItem, yesOption, decideItem } from '../workbench/link.js';
 import { decideCommand } from '../zentrale/waiting.js';
+import { catalogView } from '../zentrale/catalog.js';
 
 /* What Kevin was just listening to, so a spoken follow-up like "tell me more about the second one" makes sense. */
 export function voiceContext(kind) {
@@ -26,8 +27,11 @@ export function voiceContext(kind) {
     : 'Kevin just listened to the spoken world news summary (below). For details use get_news.\n') + asData(kind + '_heard', heard);
 }
 
+/* He talked over her last answer (barge-in), so he did not hear all of it. */
+const INTERRUPTED = '\nKevin talked over your last answer, so he did not hear all of it. Answer what he says now; repeat something from before only if he asks for it.';
+
 /* The phone already said "Okay, I got you" the moment he stopped; this reply follows it straight away. */
-const ACKED = '\nThe phone already spoke a short acknowledgement ("Okay, I got you"). Do not acknowledge again: start directly with what you did or found ("Added the dentist and moved gym to 5."), in one or two short sentences.';
+const ACKED ='\nThe phone already spoke a short acknowledgement ("Okay, I got you"). Do not acknowledge again: start directly with what you did or found ("Added the dentist and moved gym to 5."), in one or two short sentences.';
 
 /* "Hey Lina," / "Hoi Lina" / "Hallo Leena" at the start of a transcript (the phone sends the wake word along). */
 const WAKE = /^\s*(?:(?:hey|hi|hoi|hallo|hello|okay|ok|he|hej)[\s,!.]+)?l(?:i|ee|e|ea|y)n+a\b[\s,!.:;-]*/i;
@@ -109,6 +113,8 @@ const COMMAND_SAY = {
   en: { yes: 'Approved, it’s on its way.', no: 'Rejected.' },
   de: { yes: 'Freigegeben, es ist unterwegs.', no: 'Abgelehnt.' }
 };
+// a command that stays open while the same answer decided something else (or nothing): Kevin is sent to Needs you
+const COMMAND_OPEN = { en: ' A command is still waiting: decide it in Needs you.', de: ' Ein Befehl wartet noch: entscheide ihn in Needs you.' };
 // what a "yes" did, per tool
 const DONE = {
   send_invite: { en: 'Done, the invite is on its way.', de: 'Erledigt, die Einladung ist unterwegs.' },
@@ -132,12 +138,14 @@ function taskWaits(runId) {
 function commandWaits(runId) {
   return db.all("SELECT result FROM agent_actions WHERE run_id = ? AND tool = 'act' AND status = 'done' ORDER BY created_at", runId)
     .map(a => { try { return JSON.parse(a.result).waiting; } catch { return null; } })
-    .filter(w => w && typeof w.id === 'string' && /^cmd_[0-9a-f]{24}$/.test(w.id));
+    .filter(w => w && typeof w.id === 'string' && /^cmd_[0-9a-f]{24}$/.test(w.id) && commandIsWaiting(w.id));   // decided elsewhere since: not awaited
 }
+/* Read now, not from the stored tool result: Kevin may have decided it on another device. */
+const commandIsWaiting = id => db.get("SELECT 1 AS w FROM commands WHERE id = ? AND status = 'waiting'", id) != null;
 
 /* Commands wait for Kevin's yes and Lina cannot give it: if what he said is no fixed yes or no, she sends him to Needs you. */
 function commandContext(ids) {
-  const list = ids.filter(id => /^cmd_/.test(id));
+  const list = ids.filter(id => /^cmd_/.test(id) && commandIsWaiting(id));
   return list.length ? `\nThese commands (${list.join(', ')}) wait for Kevin's yes. You cannot approve or reject them and no tool can; tell Kevin in one short sentence that he decides them on the Needs you page.` : '';
 }
 
@@ -242,12 +250,80 @@ export async function preparedState(id) {
 }
 
 /**
+ * Cuts the model's text into pieces to voice while it is still writing: the first piece is the first sentence (at
+ * least `first` characters), or its first clause once that is `clause` characters long ("Heute bin ich gut
+ * aufgestellt:", "Morgen hast du drei Termine,"), so she starts at once even when the sentence is long. Later pieces
+ * gather whole sentences up to `min` characters, so the voice keeps its flow and there are fewer requests.
+ * push(delta) as text comes in, flush() at the end of a step (the model stops to use its tools: what it said before
+ * a lookup is said before it) and of the answer.
+ */
+export function sentenceCutter(emit, { first = 12, clause = 28, min = 60 } = {}) {
+  let buf = '', count = 0;
+  const cut = () => {
+    // a clause ends at a comma, colon or dash after a word, never between numbers ("um 9, 10 und 11", "18 – 22 Grad")
+    const re = count ? /[.!?…]+["”’)]*(?=\s)|\n/g : /[.!?…]+["”’)]*(?=\s)|\n|(?<!\d)[,:;]+(?=\s+\D)|(?<=\p{L})\s[–—](?=\s+\D)/gu;
+    let m;
+    while ((m = re.exec(buf))) {
+      const end = m.index + m[0].length;
+      const need = count ? min : /^[.!?…\n]/.test(m[0]) ? first : clause;
+      if (buf.slice(0, end).trim().length >= need) return end;
+    }
+    return -1;
+  };
+  return {
+    push(delta) {
+      buf += delta;
+      for (let at = cut(); at > 0; at = cut()) {
+        const piece = buf.slice(0, at).trim().replace(/^[–—,:;]\s*/, '');   // no stray dash or comma to open a piece
+        buf = buf.slice(at);
+        if (piece) { count++; emit(piece); }
+      }
+    },
+    flush() { const piece = buf.trim().replace(/^[–—,:;]\s*/, ''); buf = ''; if (piece) { count++; emit(piece); } }
+  };
+}
+
+/* Something short to say when the answer takes a moment (a lookup), so the silence never feels like she's gone.
+   Fixed phrases, so the voice comes from the cache. Settings › Lina › Fillers. */
+export const FILLERS = { en: ['One moment.', 'Let me see.'], de: ['Einen Moment.', 'Ich schau kurz.'] };
+export const FILLER_MS = 1300;
+const fillersOn = () => getSetting('lina').fillers !== false;
+let fillerN = 0;
+
+const voiceOf = (text, lang, fast) => (fast ? speak(text, lang) : synthesize({ text, lang }).then(r => r.audio.toString('base64')));
+
+/**
+ * The same exchange as linaTurn, but the answer goes out while it is still being written: send(event) gets
+ * {type:'heard', heard}, {type:'tool', name}, {type:'say', seq, text, lang, audio (base64 mp3 | null)} in the order
+ * she speaks them, and last {type:'done', …linaTurn's result without audio} or {type:'error', error}. Each piece is
+ * voiced as soon as it is cut, so the next one is ready while the first plays. stopped() true (the app went away)
+ * skips the voices that are left; the turn itself still finishes and is saved.
+ */
+export async function linaTurnStream(args, send, { stopped = () => false } = {}) {
+  let chain = Promise.resolve(), seq = 0;
+  const onSay = ({ text, lang, audio, fast }) => {
+    const n = seq++;
+    const voice = stopped() ? Promise.resolve(null) : Promise.resolve(audio ?? voiceOf(text, lang, fast)).catch(() => null);
+    chain = chain.then(async () => send({ type: 'say', seq: n, text, lang, audio: await voice }));
+  };
+  try {
+    const r = await linaTurn({ ...args, onSay, onHeard: heard => send({ type: 'heard', heard }), onTool: name => { chain = chain.then(() => send({ type: 'tool', name })); } });   // in the order it happened
+    await chain;
+    send({ type: 'done', ...r, audio: null });
+  } catch (e) {
+    await chain.catch(() => {});
+    send({ type: 'error', error: e.message || 'Lina couldn’t answer' });
+  }
+}
+
+/**
  * One spoken exchange. awaiting = ids of actions Lina just asked about; context = what Kevin just listened to
  * ('briefing' | 'world'); prepared = the id from prepareTurn instead of audio. Returns {heard, reply, lang,
  * conversationId, awaiting:[{id, summary}], tools:[{name, status, summary}], listen, audio (base64 mp3 | null),
  * voiceError, instant (answered by a prepared command), ms {stt, think, voice}}.
  */
-export async function linaTurn({ audio, type, prepared: prepId, conversationId, awaiting = [], viaWake = false, context = null, acked = false }) {
+export async function linaTurn({ audio, type, prepared: prepId, conversationId, awaiting = [], viaWake = false, context = null, acked = false,
+  interrupted = false, onSay = null, onHeard = null, onTool = null }) {
   warmQuick().catch(() => {});                                     // the model gets ready while Scribe listens
   const t0 = Date.now();
   const prep = prepId && prepared.get(prepId);
@@ -256,6 +332,8 @@ export async function linaTurn({ audio, type, prepared: prepId, conversationId, 
   const t1 = Date.now();
   if (viaWake && !saidLina(raw)) return { heard: '', reply: '', lang: 'en', conversationId, awaiting: [], listen: false, audio: null, falseWake: true };
   const heard = stripWake(raw);
+  if (heard) onHeard?.(heard);
+  let streamed = false;
   let reply = '', lang = 'en', pending = [], cid = conversationId, early = null, plan = null;
   let tools = [], ui = [];
   const waiting = awaiting.length ? db.all(`SELECT id, tool FROM agent_actions WHERE status = 'pending' AND id IN (${awaiting.map(() => '?').join(',')})`, ...awaiting) : [];
@@ -263,17 +341,20 @@ export async function linaTurn({ audio, type, prepared: prepId, conversationId, 
   const cmd = awaiting.length === 1 && /^cmd_/.test(awaiting[0]) ? awaiting[0] : null;
   const ask = waiting.length || tasks.length ? null : waitingAsk(awaiting);
   const yn = waiting.length || tasks.length || ask || cmd ? yesNo(heard) : null;
+  // commands that still wait for Kevin: no short path (page, goodbye, instant command) may swallow what he says
+  const openCmds = awaiting.filter(id => /^cmd_/.test(id) && commandIsWaiting(id));
+  const named = heard ? catalogView(heard) : null;                 // "open the Shop App Board": a view of an app, not a page
 
   if (!heard) {
     if (!viaWake || !raw.trim()) return { heard: '', reply: '', lang, conversationId: cid, awaiting: [], listen: false, audio: null };
     lang = /^\W*(hallo|hoi)\b/i.test(raw) ? 'de' : 'en';
     reply = SAY[lang].empty;                                       // only "Hey Lina" so far: ask what he wants
-  } else if (!yn && !(waiting.length || tasks.length) && (ui = pageFor(heard) ? [{ action: 'open_page', data: { page: pageFor(heard) } }] : []).length) {
+  } else if (!yn && !openCmds.length && !named && !(waiting.length || tasks.length) && (ui = pageFor(heard) ? [{ action: 'open_page', data: { page: pageFor(heard) } }] : []).length) {
     // "öffne den Kalender": the app opens it, she just says okay
     lang = guessLang(heard) === 'de' || /\b(öffne|zeig|geh|wechsel|zurück|mir)\b/i.test(heard) ? 'de' : 'en';
     reply = '';                                                     // nothing to say: the app opens it (and explains it when Live voice is on)
     cid = recordExchange(cid, heard, '(opened ' + ui[0].data.page + ')');
-  } else if (!yn && isClosing(heard)) {
+  } else if (!yn && !openCmds.length && isClosing(heard)) {
     // "danke" / "thanks, that's all": nothing more to say; the app goes back to rest
     return { heard, reply: '', lang, conversationId: cid, awaiting: [], tools: [], listen: false, audio: null, end: true, ms: { stt: t1 - t0, think: 0, voice: 0 } };
   } else if (yn) {
@@ -299,25 +380,63 @@ export async function linaTurn({ audio, type, prepared: prepId, conversationId, 
       const kinds = [...new Set([...waiting.map(a => a.tool), ...tasks.map(() => 'start_task'), ...(ask ? ['workbench_decide'] : [])])];
       reply = errors.length ? SAY[lang].fail + errors[0] : yn.answer === 'no' ? SAY[lang].no
         : kinds.length === 1 && DONE[kinds[0]] ? DONE[kinds[0]][lang] : SAY[lang].done;
+      if (openCmds.length) reply += COMMAND_OPEN[lang];
     }
-  } else if (instantOn() && !((waiting.length || tasks.length) && /^\W*(ja|jo|yes|yeah|nein|no|nö|nope)\b/i.test(heard)) &&
+  } else if (instantOn() && !openCmds.length && !named && !((waiting.length || tasks.length) && /^\W*(ja|jo|yes|yeah|nein|no|nö|nope)\b/i.test(heard)) &&
              (plan = planCommand(heard, loadWorld()))) {
     const r = await instantTurn(plan, heard, cid);
     ({ reply, lang, pending, tools, early } = r);
     ui = r.ui || [];
     cid = r.cid;
   } else {
-    const onEvent = ev => { if (ev.type === 'tool') tools.push({ name: ev.name, status: ev.status, summary: ev.summary }); else if (ev.type === 'ui') ui.push({ action: ev.action, data: ev.data }); };
-    const r = await runAgent({ message: heard, conversationId: cid, trigger: 'voice', onEvent, extraSystem: voiceContext(context) + askContext(awaiting) + commandContext(awaiting) + (acked ? ACKED : '') });
+    // streamed (onSay): every sentence is voiced the moment it is written; a lookup that takes a while gets a filler first
+    const fast = quickFor('voice');
+    const said = [];
+    let sayLang = null, filler = null, writing = false;
+    const cutter = onSay && sentenceCutter(text => {
+      clearTimeout(filler);
+      sayLang = sayLang || guessLang(text + ' ' + heard);         // her language is set by the first sentence
+      said.push(text);
+      onSay({ text, lang: sayLang, fast });
+    });
+    if (cutter && fillersOn()) {
+      filler = setTimeout(() => {
+        if (said.length || writing) return;                       // she is already answering
+        const l = guessLang(heard), text = FILLERS[l][fillerN++ % FILLERS[l].length];
+        onSay({ text, lang: l, fast: true, filler: true });
+      }, FILLER_MS);
+    }
+    const onEvent = ev => {
+      if (ev.type === 'tool') { tools.push({ name: ev.name, status: ev.status, summary: ev.summary }); onTool?.(ev.name); }
+      else if (ev.type === 'ui') ui.push({ action: ev.action, data: ev.data });
+      else if (ev.type === 'text') {
+        if (ev.text.trim()) writing = true;
+        cutter?.push(ev.text);
+        if (ev.step) cutter?.flush();                             // the tools run now: say what it wrote before them
+      }
+    };
+    let r;
+    try {
+      r = await runAgent({ message: heard, conversationId: cid, trigger: 'voice', onEvent,
+        extraSystem: voiceContext(context) + askContext(awaiting) + commandContext(awaiting) + (acked ? ACKED : '') + (interrupted ? INTERRUPTED : '') });
+    } finally { clearTimeout(filler); }
     cid = r.conversationId;
     reply = r.answer;
-    lang = guessLang(reply);
+    if (cutter) {
+      cutter.flush();
+      streamed = said.length > 0;
+      if (streamed) reply = said.join(' ');                      // what she said out loud, also a line written before a lookup
+    }
+    lang = sayLang || guessLang(reply);
     pending = [...db.all("SELECT id, summary FROM agent_actions WHERE run_id = ? AND status = 'pending' ORDER BY created_at", r.runId), ...taskWaits(r.runId), ...commandWaits(r.runId)];
   }
 
   const t2 = Date.now();
   let mp3 = null, voiceError = null;
-  if (reply) {
+  if (reply && onSay) {
+    // streamed: the agent's sentences are already out; anything else (a yes/no, an instant command) goes as one piece
+    if (!streamed) onSay({ text: reply, lang, audio: early || null, fast: !!plan || quickFor('voice') });
+  } else if (reply) {
     try { mp3 = await (early || (plan || quickFor('voice') ? speak(reply, lang) : synthesize({ text: reply, lang }).then(r => r.audio.toString('base64')))); }
     catch (e) { voiceError = e.message; }                          // the device speaks it with its own voice then
   }
