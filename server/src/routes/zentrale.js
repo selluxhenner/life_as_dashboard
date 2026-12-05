@@ -5,6 +5,8 @@ import { zentraleRegistry, labelOf } from '../zentrale/registry.js';
 import { zentraleLage } from '../zentrale/lage.js';
 import { refreshLoopback } from '../zentrale/sources.js';
 import { countUsage, usageDays } from '../zentrale/usage.js';
+import { waitingList, decideWaiting } from '../zentrale/waiting.js';
+import { listAudit } from '../zentrale/audit.js';
 
 export const zentrale = new Hono();
 
@@ -32,4 +34,30 @@ zentrale.get('/zentrale/projects', c => {
     }),
     ventures: (r.ventures || []).filter(v => v && v.id).map(v => ({ id: v.id, name: v.name || v.id }))
   });
+});
+
+/* ---------- Needs you: the waiting list, deciding on it, and the log ---------- */
+
+const MAX_BODY = 16 * 1024;
+const MAX_TEXT = 2000;
+
+zentrale.get('/zentrale/waiting', c => c.json(waitingList()));
+
+zentrale.post('/zentrale/waiting/:id/decide', async c => {
+  if (Number(c.req.header('Content-Length') || 0) > MAX_BODY) throw new HttpError(413, 'Too large');
+  const raw = await c.req.text();
+  if (Buffer.byteLength(raw) > MAX_BODY) throw new HttpError(413, 'Too large');
+  let b;
+  try { b = JSON.parse(raw); } catch { throw new HttpError(400, 'Invalid JSON'); }
+  if (!b || typeof b !== 'object' || Array.isArray(b)) b = {};
+  const text = typeof b.text === 'string' ? b.text : undefined;
+  if (text !== undefined && text.length > MAX_TEXT) throw new HttpError(400, `At most ${MAX_TEXT} characters`);
+  const user = c.get('user');
+  return c.json(await decideWaiting(c.req.param('id'), { option: b.option, text }, { by: user.deviceId, how: 'typed', user }));
+});
+
+zentrale.get('/zentrale/audit', c => {
+  const limit = c.req.query('limit');
+  const before = c.req.query('before');
+  return c.json({ lines: listAudit({ limit: limit === undefined ? 50 : limit, before: before === undefined ? null : before }) });
 });
