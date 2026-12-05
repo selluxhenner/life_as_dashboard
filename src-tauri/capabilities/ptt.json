@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "ptt",
+  "description": "The hold-to-talk strip: window commands and events only.",
+  "windows": ["ptt"],
+  "permissions": ["core:default"]
+}
