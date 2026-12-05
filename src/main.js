@@ -7,6 +7,7 @@ import './styles/lina.css';
 import './styles/features.css';
 import './styles/workbench.css';
 import './styles/ventures.css';
+import './styles/venture.css';
 import './styles/needs.css';
 import './styles/responsive.css';
 
@@ -49,6 +50,7 @@ import captures from './views/captures.js';
 import hub, { pendingApprovalCount } from './views/hub.js';
 import workbench, { workbenchNeeds } from './views/workbench.js';
 import ventures from './views/ventures.js';
+import venture from './views/venture.js';
 import needs from './views/needs.js';
 import { linaSetup, connectors } from './views/setup.js';
 import { unsorted, settleCaptures, takeCaptures } from './features/capture/captures.js';
@@ -74,6 +76,7 @@ const ROUTES = [
   { id: 'assistant', label: 'Lina', icon: 'agent', view: assistant, key: 'G .', nav: false },
   { id: 'workbench', label: 'Workbench', short: 'Work', icon: 'bolt', view: workbench, key: 'G B' },
   { id: 'ventures', label: 'Ventures', icon: 'plan', view: ventures, key: 'G V' },
+  { id: 'venture', label: 'Venture', icon: 'plan', view: venture, nav: false },
   { id: 'needs', label: 'Needs you', icon: 'check', view: needs, key: 'G Y' },
   { id: 'hub', label: 'Hub', icon: 'server', view: hub, key: 'G U' },
   // Settings opens the corner menu; Lina setup and Connectors are reached from there (and with Ctrl K)

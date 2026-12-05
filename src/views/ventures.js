@@ -61,7 +61,8 @@ function ventureRow(v) {
     numbers(v),
     v.apps.length ? h('div.ven-apps', v.apps.map(appBlock)) : null,
     v.items.length ? h('div.ven-items', v.items.map(itemRow)) : null,
-    !v.apps.length && !v.items.length && !numbers(v) ? h('p.hint', 'Nothing to show yet.') : null);
+    !v.apps.length && !v.items.length && !numbers(v) ? h('p.hint', 'Nothing to show yet.') : null,
+    v.id ? h('div.ven-links', h('a', { href: '#/venture/' + encodeURIComponent(String(v.id)) }, 'Open page')) : null);
   return h('article.ven-venture', { dataset: { light: v.light } },
     h('button.ven-row', { type: 'button', 'aria-expanded': String(open), 'aria-controls': open ? 'ven-' + v.id : null, onclick: () => toggle(v.id) },
       dot(v.light), h('span.sr-only', LIGHT_WORD[v.light] + ': '), h('b.ven-name', v.name || v.id || ''), h('span.grow.ven-line', v.line || ''),
