@@ -5,6 +5,7 @@
 // caller's own tap or sentence does. Contract: docs/zentrale.md, section "Venture page and work layouts".
 import { zentraleRegistry, labelOf } from './registry.js';
 import { mayOpen } from './grants.js';
+import { openView } from './act.js';
 
 export const LAYOUT_MAX = 12;
 
@@ -82,4 +83,20 @@ export function resolveLayout(input, registry = zentraleRegistry()) {
   } catch {
     return fail(500, 'layout failed');
   }
+}
+
+/** Open every view of a work layout, in order, as a sequence of openView calls (D15). Writes and counts nothing itself:
+    each openView writes its own `open` line and counts it. The status hangs on the answer as httpStatus, like act. */
+export async function openLayout({ caller, venture, layout, device } = {}, now = Date.now()) {
+  const r = resolveLayout({ caller, venture, layout, device });
+  const done = (httpStatus, body) => Object.defineProperty(body, 'httpStatus', { value: httpStatus, enumerable: false });
+  if (!r.ok) return done(r.status, { error: r.reason });
+  const opened = [];
+  const skipped = r.skipped.slice();
+  for (const e of r.open) {
+    const a = await openView({ caller, app: e.app, view: e.view, device: e.device ?? undefined }, now);
+    if (a.status === 'sent') opened.push({ app: e.app, view: e.view, label: e.label, command: a.command, device: a.device, online: a.online });
+    else skipped.push({ app: e.app, view: e.view, label: e.label, reason: a.reason });
+  }
+  return done(200, { venture: r.venture, layout: r.layout, device: r.device, opened, skipped });
 }
