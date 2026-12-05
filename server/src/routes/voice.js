@@ -48,7 +48,7 @@ async function recording(c) {
 }
 
 /* One spoken exchange in one request (speech in, answer + voice out), for "Hey Lina" on the phone and the desktop and
-   for push-to-talk. Query: conversationId (follow-ups), awaiting (comma-separated action ids Lina just asked yes/no
+   for push-to-talk. Query: conversationId (follow-ups), awaiting (comma-separated ids of actions, tasks, asks and commands (act_, tsk_, wbk_, cmd_) Lina just asked yes/no
    about), wake=1, context=briefing|world (what Kevin just listened to).
    prepared=<id from /voice/prepare>: no audio, the words were sent when Kevin paused. 409 when the id is unknown
    (expired, server restarted): the app then sends the recording itself. */
@@ -59,7 +59,7 @@ async function turnArgs(c) {
   if (q.prepared && !(prepared && hasPrepared(prepared))) throw new HttpError(409, 'Unknown prepared turn');
   const buf = prepared ? null : await recording(c);
   const conversationId = /^conv_\w+$/.test(q.conversationId || '') ? q.conversationId : null;
-  const awaiting = String(q.awaiting || '').split(',').filter(id => /^(act|tsk|wbk)_\w+$/.test(id)).slice(0, 5);
+  const awaiting = String(q.awaiting || '').split(',').filter(id => /^(act|tsk|wbk|cmd)_\w+$/.test(id)).slice(0, 5);
   const context = ['briefing', 'world'].includes(q.context) ? q.context : null;
   // cut=1: he talked over her last answer, so he didn't hear all of it
   return { audio: buf, type, prepared, conversationId, awaiting, viaWake: q.wake === '1', context, acked: q.acked === '1', interrupted: q.cut === '1' };

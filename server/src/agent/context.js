@@ -8,6 +8,7 @@ import { localDate, localTime, addDays } from '../lib/time.js';
 import { listTasks } from '../routes/tasks.js';
 import { pendingApprovals } from '../routes/approvals.js';
 import { workbenchControl } from '../workbench/link.js';
+import { catalogContext } from '../zentrale/catalog.js';
 
 const DATE_DAYS = 14, EVENT_DAYS = 7, MAX_TODOS = 40, MAX_EVENTS = 40;
 
@@ -45,13 +46,15 @@ export function quickContext(now = new Date()) {
     addDays(today, EVENT_DAYS + 1), today, MAX_EVENTS)
     .map(e => `${e.id} | ${eventWhen(e)} | ${e.title || '(no title)'}${e.location ? ' @ ' + e.location : ''}${e.kind === 'lesson' ? ' | school lesson, read-only' : ''}`);
 
-  return [
+  const text = [
     'Dates: ' + dates.join(', ') + '.',
     `Open todos (id | title | due | group)${open.length > MAX_TODOS ? `, first ${MAX_TODOS} of ${open.length}` : ''}:`, todos.length ? todos.join('\n') : 'none',
     'Task groups: ' + (groups.map(g => g.name).join(', ') || 'none') + '.',
     'Habits (id | label | how often):', habits.length ? habits.join('\n') : 'none',
     `Calendar, today and the next ${EVENT_DAYS} days (id | when | title):`, events.length ? events.join('\n') : 'nothing'
   ].join('\n');
+  const catalog = catalogContext();                                    // D27: the apps Lina may command, '' when none
+  return catalog ? text + '\n' + catalog : text;
 }
 
 const RECENT_TASK_MS = 3 * 3600000;

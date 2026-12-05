@@ -6,6 +6,7 @@ import { client, checkBudget, logUsage, MODELS, DATA_RULE } from '../ai/claude.j
 import { vaultBrief } from '../connectors/obsidian.js';
 import { TOOLS, toolDefs, queueAction, people } from './tools.js';
 import { quickContext, tasksContext } from './context.js';
+import { catalogContext } from '../zentrale/catalog.js';
 import { untoldCount } from '../lina/feed.js';
 /* One line, only when something is waiting, so the cached prompt stays the same otherwise. */
 const updatesLine = () => { const n = untoldCount(); return n ? `\nUnread updates for Kevin: ${n} (get_updates).` : ''; };
@@ -96,6 +97,7 @@ export function settled(uses, outcomes, said) {
   const asks = /\?["”’)\s]*$/.test(text);
   return uses.every((u, i) => {
     const r = outcomes[i], t = TOOLS[u.name];
+    if ((u.name === 'act' || u.name === 'open_view') && (r?.result?.status === 'refused' || r?.result?.error)) return false;
     if (!t || !r || r.isError) return false;
     if (r.queued || r.result?.waiting || /queued/i.test(String(r.result?.invitation || ''))) return asks;
     return t.risk === 'internal';
@@ -148,9 +150,12 @@ async function runTool(name, input, ctx) {
     if (t.ui && result && !result.error) ctx.onEvent?.({ type: 'ui', action: name, data: result });
     // propose (Lina's suggestions from the background, agent/watch.js) is logged like internal: the table only knows those
     if (t.risk === 'internal' || t.risk === 'propose') {
-      db.run(`INSERT INTO agent_actions (id, run_id, tool, input, risk, status, summary, result, created_at, decided_at) VALUES (?, ?, ?, ?, 'internal', 'done', ?, ?, ?, ?)`,
-        actionId, ctx.runId, name, j.str(parsed.data), t.summary(parsed.data), j.str(result), Date.now(), Date.now());
-      ctx.onEvent?.({ type: 'tool', name, status: 'done', summary: t.summary(parsed.data) });
+      // a refused or failed command is logged and reported as failed; the model still gets the structured answer below
+      const failed = (name === 'act' || name === 'open_view') && (result?.status === 'refused' || !!result?.error);
+      const state = failed ? 'failed' : 'done';
+      db.run(`INSERT INTO agent_actions (id, run_id, tool, input, risk, status, summary, result, created_at, decided_at) VALUES (?, ?, ?, ?, 'internal', ?, ?, ?, ?, ?)`,
+        actionId, ctx.runId, name, j.str(parsed.data), state, t.summary(parsed.data), j.str(result), Date.now(), Date.now());
+      ctx.onEvent?.({ type: 'tool', name, status: state, summary: t.summary(parsed.data) });
     } else ctx.onEvent?.({ type: 'tool', name, status: 'read', summary: name.replace(/_/g, ' ') });
     return { content: JSON.stringify(result ?? { ok: true }).slice(0, 30000), result };
   } catch (e) {
@@ -177,7 +182,7 @@ export async function runAgent({ message, conversationId, trigger = 'chat', allo
     : { model: MODELS.main, max_tokens: 16000, tools: toolDefs(allowed), ...FALLBACK, output_config: { effort: trigger === 'chat' ? 'medium' : 'low' },
         system: [{ type: 'text', text: SYSTEM, cache_control: { type: 'ephemeral' } }] };
   const tasksNow = tasksContext();
-  const system = [...base.system, { type: 'text', text: nowLine + (spoken && !quick ? ' ' + SPOKEN : '') + (quick ? '\n' + quickContext(now) : '') + (vaultBrief() ? '\n' + vaultBrief() : '') + (tasksNow ? '\n' + tasksNow : '') + updatesLine() + (extraSystem ? '\n' + extraSystem : '') }];
+  const system = [...base.system, { type: 'text', text: nowLine + (spoken && !quick ? ' ' + SPOKEN : '') + (quick ? '\n' + quickContext(now) : (c => (c ? '\n' + c : ''))(catalogContext())) + (vaultBrief() ? '\n' + vaultBrief() : '') + (tasksNow ? '\n' + tasksNow : '') + updatesLine() + (extraSystem ? '\n' + extraSystem : '') }];
   const history = loadHistory(cid);
   const messages = quick ? recentHistory(history) : history;
   const userMsg = { role: 'user', content: [{ type: 'text', text: message }] };
