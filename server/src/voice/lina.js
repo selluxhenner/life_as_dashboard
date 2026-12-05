@@ -226,18 +226,20 @@ export async function preparedState(id) {
 
 /**
  * Cuts the model's text into pieces to voice while it is still writing: the first piece is the first sentence (at
- * least `first` characters), so she starts at once; later ones gather sentences up to `min` characters, so the voice
- * keeps its flow and there are fewer requests. push(delta) as text comes in, flush() at the end of a step (the model
- * stops to use its tools: what it said before a lookup is said before it) and of the answer.
+ * least `first` characters), or its first clause once that is `clause` characters long ("Heute bin ich gut
+ * aufgestellt:", "Morgen hast du drei Termine,"), so she starts at once even when the sentence is long. Later pieces
+ * gather whole sentences up to `min` characters, so the voice keeps its flow and there are fewer requests.
+ * push(delta) as text comes in, flush() at the end of a step (the model stops to use its tools: what it said before
+ * a lookup is said before it) and of the answer.
  */
-export function sentenceCutter(emit, { first = 12, min = 60 } = {}) {
+export function sentenceCutter(emit, { first = 12, clause = 28, min = 60 } = {}) {
   let buf = '', count = 0;
   const cut = () => {
-    const need = count ? min : first;
-    const re = /[.!?…]+["”’)]*(?=\s)|\n/g;
+    const re = count ? /[.!?…]+["”’)]*(?=\s)|\n/g : /[.!?…]+["”’)]*(?=\s)|\n|[,:;]+(?=\s)|\s[–—](?=\s)/g;
     let m;
     while ((m = re.exec(buf))) {
       const end = m.index + m[0].length;
+      const need = count ? min : /^[.!?…\n]/.test(m[0]) ? first : clause;
       if (buf.slice(0, end).trim().length >= need) return end;
     }
     return -1;

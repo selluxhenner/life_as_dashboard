@@ -526,6 +526,12 @@ test('streamed turn: the first sentence comes alone and voiced, the rest follows
   cut.flush();
   // "Sure." alone is too short to voice on its own; later pieces gather sentences to about 60 characters
   assert.deepEqual(pieces, ['Sure. You have three meetings tomorrow.', 'The first is at nine with Anna. Then lunch. Shall I move it?']);
+  // a long first sentence: she starts with its first clause; a short clause ("Kevin,") waits for more
+  const long = [];
+  const cutLong = sentenceCutter(p => long.push(p));
+  for (const d of ['Kevin, heute bin ich gut aufgestellt: ', 'du hast den Hackathon von 9:15 bis 20:30, ', 'dazwischen um 12:30 eine Besichtigung. Danach ist frei.']) cutLong.push(d);
+  cutLong.flush();
+  assert.deepEqual(long, ['Kevin, heute bin ich gut aufgestellt:', 'du hast den Hackathon von 9:15 bis 20:30, dazwischen um 12:30 eine Besichtigung.', 'Danach ist frei.']);   // times keep their colon
   const list = [];
   const cutList = sentenceCutter(p => list.push(p));
   cutList.push('Your todos for today:\nMilk\nBread\nEggs\nCall the dentist about Friday.\n');
