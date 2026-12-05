@@ -412,7 +412,35 @@ it stays null.
   something needs you` and the body `Open Needs you to decide.` Results, expiries and refusals never push. A failure of
   the push or the feed does not stop the call.
 
-## Tables (migrations 0019 and 0020)
+## Speaker's computer
+
+A view that Kevin opens opens on the computer he sits at. `server/src/zentrale/speaker.js` holds the pure functions;
+the rule applies only to sentences from Kevin, by voice or chat.
+
+- **`devices.hub_device`** (migration 0021) is the registry name of the computer a paired desktop app runs on, `null`
+  when it never reported. The app reports itself at every start with `PUT /api/devices/self { hostname, os }`
+  (`hostname` a string of 1 to 253 characters, `os` a string of up to 20). The node's `os`, `hostnames`,
+  `tailnet_name` and `name` are matched without case, with and without the domain. Each call overwrites the old
+  value; the answer is `200 { ok: true, hub_device }`. Errors: `403` `The master token is no device`; `400`
+  `hostname and os are required`; `503` `registry not loaded`; `422` `no device matches hostname <hostname>`.
+  `GET /api/devices` returns `hub_device` per device.
+- **The hint `computer`.** The push-to-talk window sends `computer` (query parameter) with every sentence, so two
+  computers with one token do not switch each other. The speaker of a sentence is: (1) `computer`, when it is a
+  registry device with status `active`; (2) else `hub_device` of the paired device; (3) else none (master token,
+  phone, never reported). The speaker is set only around the Lina turn routes under `/voice` and `/agent/chat`; no
+  other route, job or Hermes order has one.
+- **The rule.** Only for `open`, only without `device`, only in Kevin's sentences by voice and chat: the target is the
+  speaker's computer when it is one of the candidates, else the first reachable candidate, else the first candidate.
+  The speaker's computer counts even when its node is not reachable: the command is born with `online` false and
+  expires after 10 minutes like any other. A `device` in the call always goes first. `kind` `action` is unchanged,
+  and `POST /api/zentrale/open` with a token has no speaker and chooses as before.
+- **A computer in the sentence.** A sentence that ends with `auf|am|an|im|on|at`, an optional article (`dem`, `den`,
+  `der`, `meinem`, `meinen`, `the`, `my`) and one word names a computer. Among active devices the word is (1) the
+  device name, (2) else one piece of the name split at `-`, (3) else `mac` or `macbook` for the one macOS device,
+  `pc` or `windows` for the one Windows device. Two or more matches in one step mean no computer. The reply names it
+  with `the Mac`, `the laptop` or `the PC` (`dem Mac`, `dem Laptop`, `dem PC` in German), else the device name.
+
+## Tables (migrations 0019, 0020 and 0021)
 
 | Table | Holds |
 |---|---|
@@ -421,6 +449,8 @@ it stays null.
 | `zentrale_usage` | per `(user_id, date)`: `lage`, `act`, `open` counters |
 | `commands` | one row per accepted command (migration 0020): `id` (`cmd_` and 24 hex characters), `user_id`, `app`, `kind` (`action` or `open`), `name`, `args` (JSON), `rev`, `by`, `risk`, `target` (`node`, `app` or `hermes`), `device`, `status`, `decided_by`, `decided_how` (`typed` or `word`), `decided_at`, `ready_at`, `sent_at`, `sent_to` (`links.id`), `finished_at`, `ok`, `message`, `task_id`, `approval_id`, `created_at` |
 | `audit` | the log (migration 0020): `id`, `user_id`, `at`, `kind`, `caller`, `how`, `app`, `name`, `risk`, `device`, `outcome`, `reason`, `args`, `ref`, `message`; indexes on `commands` `(target, device, status)` and `(status, created_at)`, on `audit` `(at)` |
+
+`devices.hub_device` (migration 0021) is a nullable `TEXT` column on the existing `devices` table.
 
 States from `workbench-link`, `health` and `ops-reports` are derived on each read and never stored. Every table keeps
 `user_id`. The registry itself is pulled from the hub repo with the other hub files and kept in
