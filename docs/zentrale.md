@@ -440,6 +440,39 @@ the rule applies only to sentences from Kevin, by voice or chat.
   `pc` or `windows` for the one Windows device. Two or more matches in one step mean no computer. The reply names it
   with `the Mac`, `the laptop` or `the PC` (`dem Mac`, `dem Laptop`, `dem PC` in German), else the device name.
 
+## Venture page and work layouts
+
+Plan VEN gives every venture a page and lets a work layout open all its views on the computer Kevin sits at. The page
+and the layout come only from the registry and the state; no code knows an app by name. Texts from the registry
+(view, layout and app labels) are data and never choose a layout, a computer or an action.
+
+- **`GET /api/zentrale/venture/:id?computer=&seen=1`** (app token) answers one venture: its name, its apps with their
+  state, actions and views, its work layouts, and `here`, the computer the page is read from (`computer`, when it is a
+  registry device with status `active`, else the paired device's `hub_device`, else `null`). The page reads only the
+  registry and the state: no answer contains the `run` of an action or the address (`open`) of a view. An unknown venture
+  is `404`, an unloaded registry `503` `registry not loaded`.
+- **`POST /api/zentrale/layout { venture, layout?, device? }`** (full or ops token, like `act` and `open`) opens the
+  views of a work layout, one `open` call each, and answers
+  `{ ok, venture: { id, name }, layout: { id, label }, device, opened: [...], skipped: [...] }`. Without `layout` the
+  venture's first layout is used. The target is `device` when named, else the speaker's computer, else `route()`
+  chooses per view as before. Errors: `400` `malformed request`, `503` `registry not loaded`, `404` `unknown venture`,
+  `404` `unknown layout`, `404` `no layout` (no layout named and the venture has none), `422` `unknown device <d>`
+  (neither empty nor the name of an active device).
+- **`skipped`** is a list of `{ app, view, label, reason }`. An entry that is not `app/view` (lower case letters,
+  digits, `-` and `_`, up to 60 characters each) is skipped with `malformed view` and `app` and `view` `null`; a pair
+  that came before falls away silently. The reasons are: `unknown view` (app or view not in the registry), the reason
+  of the grant check when the caller may not open it, `not on <device>` (a device was chosen and the view does not run
+  there), and `more than 12 views` (at most 12 views are opened per layout).
+- **The rule.** A layout goes to the named computer (`device` in the call or in the sentence), else to the speaker's
+  computer (the sentence's speaker, or the tapping device's `hub_device`), else `route()` chooses per view. A view
+  that does not exist on the target is skipped and named, never redirected to another computer. Actions are
+  unchanged: a button for an action sends no `device`.
+- **The instant command** `open <venture> for work` (German `öffne <Venture> zum Arbeiten`) opens the first layout of
+  that venture, with a computer in the sentence as `on the PC` or `auf dem PC`.
+- **Windows are opened, never placed.** A layout is a sequence of `open` commands: no monitor, no position and no size.
+
+These two routes are zentrale 1.2.0; hub.yaml names 1.2.0 once SCH has merged.
+
 ## Tables (migrations 0019, 0020 and 0021)
 
 | Table | Holds |
