@@ -235,7 +235,8 @@ export async function preparedState(id) {
 export function sentenceCutter(emit, { first = 12, clause = 28, min = 60 } = {}) {
   let buf = '', count = 0;
   const cut = () => {
-    const re = count ? /[.!?…]+["”’)]*(?=\s)|\n/g : /[.!?…]+["”’)]*(?=\s)|\n|[,:;]+(?=\s)|\s[–—](?=\s)/g;
+    // a clause ends at a comma, colon or dash after a word, never between numbers ("um 9, 10 und 11", "18 – 22 Grad")
+    const re = count ? /[.!?…]+["”’)]*(?=\s)|\n/g : /[.!?…]+["”’)]*(?=\s)|\n|(?<!\d)[,:;]+(?=\s+\D)|(?<=\p{L})\s[–—](?=\s+\D)/gu;
     let m;
     while ((m = re.exec(buf))) {
       const end = m.index + m[0].length;
@@ -248,12 +249,12 @@ export function sentenceCutter(emit, { first = 12, clause = 28, min = 60 } = {})
     push(delta) {
       buf += delta;
       for (let at = cut(); at > 0; at = cut()) {
-        const piece = buf.slice(0, at).trim();
+        const piece = buf.slice(0, at).trim().replace(/^[–—,:;]\s*/, '');   // no stray dash or comma to open a piece
         buf = buf.slice(at);
         if (piece) { count++; emit(piece); }
       }
     },
-    flush() { const piece = buf.trim(); buf = ''; if (piece) { count++; emit(piece); } }
+    flush() { const piece = buf.trim().replace(/^[–—,:;]\s*/, ''); buf = ''; if (piece) { count++; emit(piece); } }
   };
 }
 
