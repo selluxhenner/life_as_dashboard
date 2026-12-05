@@ -322,6 +322,10 @@ export function linaPanel() {
         ? 'The usual ones skip the model and answer right away: “add dentist tomorrow at 3”, “move the dentist to 4”, “cancel the dentist”, “add task buy milk”, “mark gym as done”, “delete the gym task”, “give me an overview”. Anything else goes to Lina as before.'
         : 'Off: every spoken command goes to the model.',
         toggle(lina.instant !== false, v => patchLina({ instant: v }), 'Instant commands')) : null,
+      row('Fillers', lina.fillers !== false
+        ? 'When an answer needs a lookup, Lina says a short “One moment.” first, so the silence never feels like she’s gone.'
+        : 'Off: she stays quiet until her answer is ready.',
+        toggle(lina.fillers !== false, v => patchLina({ fillers: v }), 'Fillers')),
       h('div.set-sep'),
       vaultRow(),
       h('div.set-sep'),

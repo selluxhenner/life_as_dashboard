@@ -1,14 +1,14 @@
 // Hands-free listening in the app, the way the phone does it (LinaService): the microphone stays open for the whole
 // conversation and each turn records until Kevin pauses. A simple energy detector with a moving noise floor ends a
-// turn 0.6 s after the last speech, or later when what he said so far is not a finished request (finished()). At the
-// first short pause (0.25 s) onPause gets what he said so far, so the server can start on it before the turn is over;
-// onResume says he went on talking after all. Audio is 16 kHz mono WAV.
+// turn 0.6 s after the last speech, 0.4 s when the server already read it as a finished request (finished()), or later
+// when it is not. At the first short pause (0.22 s) onPause gets what he said so far, so the server can start on it
+// before the turn is over; onResume says he went on talking after all. Audio is 16 kHz mono WAV.
 
 const RATE = 16000;
-export const END_MS = 600, PAUSE_MS = 250;
+export const END_MS = 600, PAUSE_MS = 220;
 // finished() says whether what he said so far is a whole request (the server read it at the pause): true ends the turn
 // at FINISHED_MS, false ("Hey Lina, add a task.") waits for the rest up to OPEN_MS, null (not read yet) up to UNSURE_MS.
-export const FINISHED_MS = 450, UNSURE_MS = 1200, OPEN_MS = 2500;
+export const FINISHED_MS = 400, UNSURE_MS = 1200, OPEN_MS = 2500;
 // After this much talking he may be explaining something and just thinking between sentences: wait longer.
 export const LONG_SPEECH_MS = 5000, LONG_MS = 1800;
 

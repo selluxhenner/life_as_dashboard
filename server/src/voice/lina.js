@@ -24,8 +24,11 @@ export function voiceContext(kind) {
     : 'Kevin just listened to the spoken world news summary (below). For details use get_news.\n') + asData(kind + '_heard', heard);
 }
 
+/* He talked over her last answer (barge-in), so he did not hear all of it. */
+const INTERRUPTED = '\nKevin talked over your last answer, so he did not hear all of it. Answer what he says now; repeat something from before only if he asks for it.';
+
 /* The phone already said "Okay, I got you" the moment he stopped; this reply follows it straight away. */
-const ACKED = '\nThe phone already spoke a short acknowledgement ("Okay, I got you"). Do not acknowledge again: start directly with what you did or found ("Added the dentist and moved gym to 5."), in one or two short sentences.';
+const ACKED ='\nThe phone already spoke a short acknowledgement ("Okay, I got you"). Do not acknowledge again: start directly with what you did or found ("Added the dentist and moved gym to 5."), in one or two short sentences.';
 
 /* "Hey Lina," / "Hoi Lina" / "Hallo Leena" at the start of a transcript (the phone sends the wake word along). */
 const WAKE = /^\s*(?:(?:hey|hi|hoi|hallo|hello|okay|ok|he|hej)[\s,!.]+)?l(?:i|ee|e|ea|y)n+a\b[\s,!.:;-]*/i;
@@ -222,12 +225,76 @@ export async function preparedState(id) {
 }
 
 /**
+ * Cuts the model's text into pieces to voice while it is still writing: the first piece is the first sentence (at
+ * least `first` characters), so she starts at once; later ones gather sentences up to `min` characters, so the voice
+ * keeps its flow and there are fewer requests. push(delta) as text comes in, flush() at the end.
+ */
+export function sentenceCutter(emit, { first = 12, min = 60 } = {}) {
+  let buf = '', count = 0;
+  const cut = () => {
+    const need = count ? min : first;
+    const re = /[.!?…]+["”’)]*(?=\s)|\n/g;
+    let m;
+    while ((m = re.exec(buf))) {
+      const end = m.index + m[0].length;
+      if (buf.slice(0, end).trim().length >= need) return end;
+    }
+    return -1;
+  };
+  return {
+    push(delta) {
+      buf += delta;
+      for (let at = cut(); at > 0; at = cut()) {
+        const piece = buf.slice(0, at).trim();
+        buf = buf.slice(at);
+        if (piece) { count++; emit(piece); }
+      }
+    },
+    flush() { const piece = buf.trim(); buf = ''; if (piece) { count++; emit(piece); } }
+  };
+}
+
+/* Something short to say when the answer takes a moment (a lookup), so the silence never feels like she's gone.
+   Fixed phrases, so the voice comes from the cache. Settings › Lina › Fillers. */
+export const FILLERS = { en: ['One moment.', 'Let me see.'], de: ['Einen Moment.', 'Ich schau kurz.'] };
+export const FILLER_MS = 1300;
+const fillersOn = () => getSetting('lina').fillers !== false;
+let fillerN = 0;
+
+const voiceOf = (text, lang, fast) => (fast ? speak(text, lang) : synthesize({ text, lang }).then(r => r.audio.toString('base64')));
+
+/**
+ * The same exchange as linaTurn, but the answer goes out while it is still being written: send(event) gets
+ * {type:'heard', heard}, {type:'tool', name}, {type:'say', seq, text, lang, audio (base64 mp3 | null)} in the order
+ * she speaks them, and last {type:'done', …linaTurn's result without audio} or {type:'error', error}. Each piece is
+ * voiced as soon as it is cut, so the next one is ready while the first plays. stopped() true (the app went away)
+ * skips the voices that are left; the turn itself still finishes and is saved.
+ */
+export async function linaTurnStream(args, send, { stopped = () => false } = {}) {
+  let chain = Promise.resolve(), seq = 0;
+  const onSay = ({ text, lang, audio, fast }) => {
+    const n = seq++;
+    const voice = stopped() ? Promise.resolve(null) : Promise.resolve(audio ?? voiceOf(text, lang, fast)).catch(() => null);
+    chain = chain.then(async () => send({ type: 'say', seq: n, text, lang, audio: await voice }));
+  };
+  try {
+    const r = await linaTurn({ ...args, onSay, onHeard: heard => send({ type: 'heard', heard }), onTool: name => send({ type: 'tool', name }) });
+    await chain;
+    send({ type: 'done', ...r, audio: null });
+  } catch (e) {
+    await chain.catch(() => {});
+    send({ type: 'error', error: e.message || 'Lina couldn’t answer' });
+  }
+}
+
+/**
  * One spoken exchange. awaiting = ids of actions Lina just asked about; context = what Kevin just listened to
  * ('briefing' | 'world'); prepared = the id from prepareTurn instead of audio. Returns {heard, reply, lang,
  * conversationId, awaiting:[{id, summary}], tools:[{name, status, summary}], listen, audio (base64 mp3 | null),
  * voiceError, instant (answered by a prepared command), ms {stt, think, voice}}.
  */
-export async function linaTurn({ audio, type, prepared: prepId, conversationId, awaiting = [], viaWake = false, context = null, acked = false }) {
+export async function linaTurn({ audio, type, prepared: prepId, conversationId, awaiting = [], viaWake = false, context = null, acked = false,
+  interrupted = false, onSay = null, onHeard = null, onTool = null }) {
   warmQuick().catch(() => {});                                     // the model gets ready while Scribe listens
   const t0 = Date.now();
   const prep = prepId && prepared.get(prepId);
@@ -236,6 +303,8 @@ export async function linaTurn({ audio, type, prepared: prepId, conversationId, 
   const t1 = Date.now();
   if (viaWake && !saidLina(raw)) return { heard: '', reply: '', lang: 'en', conversationId, awaiting: [], listen: false, audio: null, falseWake: true };
   const heard = stripWake(raw);
+  if (heard) onHeard?.(heard);
+  let streamed = false;
   let reply = '', lang = 'en', pending = [], cid = conversationId, early = null, plan = null;
   let tools = [], ui = [];
   const waiting = awaiting.length ? db.all(`SELECT id, tool FROM agent_actions WHERE status = 'pending' AND id IN (${awaiting.map(() => '?').join(',')})`, ...awaiting) : [];
@@ -278,17 +347,50 @@ export async function linaTurn({ audio, type, prepared: prepId, conversationId, 
     ui = r.ui || [];
     cid = r.cid;
   } else {
-    const onEvent = ev => { if (ev.type === 'tool') tools.push({ name: ev.name, status: ev.status, summary: ev.summary }); else if (ev.type === 'ui') ui.push({ action: ev.action, data: ev.data }); };
-    const r = await runAgent({ message: heard, conversationId: cid, trigger: 'voice', onEvent, extraSystem: voiceContext(context) + askContext(awaiting) + (acked ? ACKED : '') });
+    // streamed (onSay): every sentence is voiced the moment it is written; a lookup that takes a while gets a filler first
+    const fast = quickFor('voice');
+    const said = [];
+    let sayLang = null, filler = null;
+    const cutter = onSay && sentenceCutter(text => {
+      clearTimeout(filler);
+      sayLang = sayLang || guessLang(text + ' ' + heard);         // her language is set by the first sentence
+      said.push(text);
+      onSay({ text, lang: sayLang, fast });
+    });
+    if (cutter && fillersOn()) {
+      filler = setTimeout(() => {
+        if (said.length) return;
+        const l = guessLang(heard), text = FILLERS[l][fillerN++ % FILLERS[l].length];
+        onSay({ text, lang: l, fast: true, filler: true });
+      }, FILLER_MS);
+    }
+    const onEvent = ev => {
+      if (ev.type === 'tool') { tools.push({ name: ev.name, status: ev.status, summary: ev.summary }); onTool?.(ev.name); }
+      else if (ev.type === 'ui') ui.push({ action: ev.action, data: ev.data });
+      else if (ev.type === 'text') cutter?.push(ev.text);
+    };
+    let r;
+    try {
+      r = await runAgent({ message: heard, conversationId: cid, trigger: 'voice', onEvent,
+        extraSystem: voiceContext(context) + askContext(awaiting) + (acked ? ACKED : '') + (interrupted ? INTERRUPTED : '') });
+    } finally { clearTimeout(filler); }
     cid = r.conversationId;
     reply = r.answer;
-    lang = guessLang(reply);
+    if (cutter) {
+      cutter.flush();
+      streamed = said.length > 0;
+      if (streamed) reply = said.join(' ');                      // what she said out loud, also a line written before a lookup
+    }
+    lang = sayLang || guessLang(reply);
     pending = [...db.all("SELECT id, summary FROM agent_actions WHERE run_id = ? AND status = 'pending' ORDER BY created_at", r.runId), ...taskWaits(r.runId)];
   }
 
   const t2 = Date.now();
   let mp3 = null, voiceError = null;
-  if (reply) {
+  if (reply && onSay) {
+    // streamed: the agent's sentences are already out; anything else (a yes/no, an instant command) goes as one piece
+    if (!streamed) onSay({ text: reply, lang, audio: early || null, fast: !!plan || quickFor('voice') });
+  } else if (reply) {
     try { mp3 = await (early || (plan || quickFor('voice') ? speak(reply, lang) : synthesize({ text: reply, lang }).then(r => r.audio.toString('base64')))); }
     catch (e) { voiceError = e.message; }                          // the device speaks it with its own voice then
   }
