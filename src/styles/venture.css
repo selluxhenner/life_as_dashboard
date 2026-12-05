@@ -1,0 +1,31 @@
+/* Venture page: work layouts, one panel per bench in a grid, then the product. Reuses the ven-* pieces of ventures.css. */
+.vp-back { color: var(--signal); font-size: var(--fs-sm); }
+.vp-state { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2) var(--s-4); margin-bottom: var(--s-4); font-size: var(--fs-sm); }
+.venture > .panel, .venture > .vp-benches { margin-bottom: var(--s-5); }
+
+.vp-layouts { display: grid; }
+.vp-layout { display: flex; align-items: center; gap: var(--s-3); padding: var(--s-3) 0; border-bottom: 1px solid var(--seam); }
+.vp-layout:last-child { border-bottom: 0; }
+.vp-layout .sub { overflow-wrap: anywhere; }
+
+.vp-benches { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: var(--s-4); align-items: start; }
+.vp-bench { display: grid; gap: var(--s-3); min-width: 0; }
+.vp-actions, .vp-views { display: grid; gap: var(--s-3); }
+.vp-action { display: grid; gap: var(--s-2); }
+.vp-fields { display: flex; flex-wrap: wrap; gap: var(--s-2); }
+.vp-field { display: grid; gap: 2px; font-size: var(--fs-xs); min-width: 0; }
+.vp-action-row, .vp-view { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; min-height: 44px; }
+.vp-view .grow { min-width: 0; overflow-wrap: anywhere; }
+
+.vp-product { display: grid; gap: var(--s-5); }
+.vp-block { display: grid; gap: var(--s-2); }
+.vp-block h3 { margin: 0; color: var(--ink-3); font-size: var(--fs-xs); font-weight: 500; }
+.vp-plan { display: grid; gap: var(--s-1); }
+.vp-plan-head, .vp-phase { display: flex; align-items: center; gap: var(--s-2); font-size: var(--fs-sm); min-width: 0; }
+.vp-plan-head b, .vp-phase .grow { min-width: 0; overflow-wrap: anywhere; }
+.vp-phases { display: grid; gap: var(--s-1); padding-left: var(--s-4); }
+
+@media (max-width: 860px) {
+  .vp-benches { grid-template-columns: minmax(0, 1fr); }
+  .vp-layout { flex-wrap: wrap; }
+}
