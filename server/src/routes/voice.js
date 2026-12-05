@@ -8,6 +8,7 @@ import { elevenVoices, elevenAccount, elevenRealtimeToken, REALTIME_STT_URL, ELE
 import { briefingScript } from '../jobs/briefing.js';
 import { worldScript } from '../jobs/news.js';
 import { linaTurn, linaTurnStream, prepareTurn, hasPrepared, preparedState, preparedVoice } from '../voice/lina.js';
+import { withSpeaker, speakerOf } from '../zentrale/speaker.js';
 import { warmQuick, quickFor } from '../agent/runner.js';
 import { accessSync, constants as fsConstants } from 'node:fs';
 import { vaultConnected, vaultRoot, vaultOverview, readNote } from '../connectors/obsidian.js';
@@ -49,7 +50,7 @@ async function recording(c) {
 
 /* One spoken exchange in one request (speech in, answer + voice out), for "Hey Lina" on the phone and the desktop and
    for push-to-talk. Query: conversationId (follow-ups), awaiting (comma-separated ids of actions, tasks, asks and commands (act_, tsk_, wbk_, cmd_) Lina just asked yes/no
-   about), wake=1, context=briefing|world (what Kevin just listened to).
+   about), wake=1, computer=<device> (the computer the push-to-talk key sits on), context=briefing|world (what Kevin just listened to).
    prepared=<id from /voice/prepare>: no audio, the words were sent when Kevin paused. 409 when the id is unknown
    (expired, server restarted): the app then sends the recording itself. */
 async function turnArgs(c) {
@@ -62,9 +63,12 @@ async function turnArgs(c) {
   const awaiting = String(q.awaiting || '').split(',').filter(id => /^(act|tsk|wbk|cmd)_\w+$/.test(id)).slice(0, 5);
   const context = ['briefing', 'world'].includes(q.context) ? q.context : null;
   // cut=1: he talked over her last answer, so he didn't hear all of it
-  return { audio: buf, type, prepared, conversationId, awaiting, viaWake: q.wake === '1', context, acked: q.acked === '1', interrupted: q.cut === '1' };
+  return { audio: buf, type, prepared, conversationId, awaiting, viaWake: q.wake === '1', context, acked: q.acked === '1', interrupted: q.cut === '1', computer: typeof q.computer === 'string' ? q.computer : undefined };
 }
-voice.post('/voice/turn', async c => c.json(await linaTurn(await turnArgs(c))));
+voice.post('/voice/turn', async c => {
+  const args = await turnArgs(c);
+  return c.json(await withSpeaker(speakerOf(c.get('user'), args.computer), () => linaTurn(args)));
+});
 
 /* The same turn, streamed: one JSON line per event (linaTurnStream), so the app plays her first sentence while she is
    still writing the rest. A bad request still fails with its status before anything is streamed. */
@@ -74,7 +78,7 @@ voice.post('/voice/turn/stream', async c => {
   let out, gone = false;
   const body = new ReadableStream({ start(ctrl) { out = ctrl; }, cancel() { gone = true; } });
   const send = ev => { if (gone) return; try { out.enqueue(enc.encode(JSON.stringify(ev) + '\n')); } catch { gone = true; } };
-  linaTurnStream(args, send, { stopped: () => gone }).finally(() => { if (!gone) try { out.close(); } catch { /* closed */ } });
+  withSpeaker(speakerOf(c.get('user'), args.computer), () => linaTurnStream(args, send, { stopped: () => gone })).finally(() => { if (!gone) try { out.close(); } catch { /* closed */ } });
   return c.body(body, 200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
 });
 
@@ -83,13 +87,15 @@ voice.post('/voice/turn/stream', async c => {
    JSON {text}: the app's live transcript, so the answer is immediate: {id, heard, finished}. */
 voice.post('/voice/prepare', async c => {
   const type = c.req.header('Content-Type') || 'audio/wav';
+  const speaker = speakerOf(c.get('user'), c.req.query('computer'));
   if (type.includes('json')) {
     const text = String((await body(c)).text || '').slice(0, 2000);
     if (!text.trim()) throw new HttpError(400, 'No text');
-    const id = prepareTurn({ text });
+    const id = withSpeaker(speaker, () => prepareTurn({ text }));
     return c.json({ id, ...(await preparedState(id)) });
   }
-  return c.json({ id: prepareTurn({ audio: await recording(c), type }) });
+  const audio = await recording(c);
+  return c.json({ id: withSpeaker(speaker, () => prepareTurn({ audio, type })) });
 });
 
 /* A single-use token for the app to stream its microphone to ElevenLabs' live transcription (Scribe v2 Realtime).

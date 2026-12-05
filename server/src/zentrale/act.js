@@ -10,6 +10,7 @@ import { countUsage } from './usage.js';
 import { createCommand, getCommand, markSent, sweep } from './commands.js';
 import { writeAudit, looksSecret } from './audit.js';
 import { mayCall, mayOpen } from './grants.js';
+import { targetFor, currentSpeaker } from './speaker.js';
 import { notify } from '../notify/index.js';
 
 const ID_RE = /^[a-z0-9][a-z0-9_-]{0,59}$/;
@@ -90,7 +91,8 @@ function route(app, entry, kind, device, now) {
     pick = device;
   } else {
     if (!cands.length) throw new Stop(422, 'no device to run on');
-    pick = cands.find(online) || cands[0];
+    // D13: an open from Kevin's sentence goes to the computer he speaks on, even when its node is off right now
+    pick = (kind === 'open' && targetFor(cands, currentSpeaker())) || cands.find(online) || cands[0];
   }
   if (pick === own) return { target: 'hermes', device: pick, online: true };
   const mine = nodeLinks(pick);

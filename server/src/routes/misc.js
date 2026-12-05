@@ -6,6 +6,8 @@ import { config } from '../config.js';
 import { HttpError, body, str } from '../http.js';
 import { allSettings, setSetting, getSetting, DEFAULTS } from '../settings.js';
 import { pairDevice } from '../auth.js';
+import { zentraleRegistry } from '../zentrale/registry.js';
+import { matchHost, speakerOf, withSpeaker } from '../zentrale/speaker.js';
 import { getBriefing, generateBriefing, ensureSpoken } from '../jobs/briefing.js';
 import { latestDigest } from '../jobs/news.js';
 import { marketPulse } from '../jobs/markets.js';
@@ -40,7 +42,21 @@ misc.post('/devices/pair', async c => {
   // scope 'ops': a token for the agent box that may only post ops reports.
   return c.json(pairDevice({ name: str(b.name, 80), platform: str(b.platform, 20), scope: b.scope === undefined ? 'full' : b.scope }), 201);
 });
-misc.get('/devices', c => c.json({ devices: db.all('SELECT id, name, platform, scope, created_at, last_seen_at, revoked FROM devices ORDER BY created_at DESC') }));
+// Called by the desktop app at every start: it reports its computer name and system, and the server stores which
+// registry device that is (hub_device). The reported name only picks a name from the registry (D3), nothing else.
+misc.put('/devices/self', async c => {
+  const u = c.get('user');
+  if (u.deviceId === 'master') throw new HttpError(403, 'The master token is no device');
+  const b = await body(c);
+  const { hostname, os } = b;
+  if (typeof hostname !== 'string' || !hostname || hostname.length > 253 || typeof os !== 'string' || os.length > 20) throw new HttpError(400, 'hostname and os are required');
+  if (zentraleRegistry().rev == null) throw new HttpError(503, 'registry not loaded');
+  const hub_device = matchHost(hostname, os);
+  if (!hub_device) throw new HttpError(422, `no device matches hostname ${hostname}`);
+  db.run('UPDATE devices SET hub_device = ? WHERE id = ? AND user_id = ?', hub_device, u.deviceId, u.userId);
+  return c.json({ ok: true, hub_device });
+});
+misc.get('/devices', c => c.json({ devices: db.all('SELECT id, name, platform, scope, hub_device, created_at, last_seen_at, revoked FROM devices ORDER BY created_at DESC') }));
 /* Revoking is master-only, like pairing: otherwise any one leaked device token could lock out every other device. */
 misc.delete('/devices/:id', c => {
   if (c.get('user').deviceId !== 'master') throw new HttpError(403, 'Revoke devices with the master token');
@@ -68,11 +84,12 @@ misc.post('/agent/chat', async c => {
   const message = str(b.message, 4000);
   if (!message) throw new HttpError(400, 'Empty message');
   const conversationId = typeof b.conversationId === 'string' && /^conv_\w+$/.test(b.conversationId) ? b.conversationId : uid('conv_');
+  const speaker = speakerOf(c.get('user'), c.req.query('computer'));
   return streamSSE(c, async stream => {
     const send = ev => stream.writeSSE({ data: JSON.stringify(ev) });
     await send({ type: 'start', conversationId });
     try {
-      await runAgent({ message, conversationId, trigger: b.channel === 'voice' ? 'voice' : 'chat', onEvent: send, extraSystem: voiceContext(b.context) });
+      await withSpeaker(speaker, () => runAgent({ message, conversationId, trigger: b.channel === 'voice' ? 'voice' : 'chat', onEvent: send, extraSystem: voiceContext(b.context) }));
     } catch (e) {
       await send({ type: 'error', message: e.message });
     }
