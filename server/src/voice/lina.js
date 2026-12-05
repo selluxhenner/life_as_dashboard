@@ -181,6 +181,7 @@ async function instantTurn(plan, heard, cid) {
     const failed = r.results.find(x => x.isError);
     const waits = r.results.some(x => x.queued || x.result?.waiting);
     if (failed) reply = SAY[plan.lang].fail + failed.content.replace(/^Tool failed: /, '');
+    else if (plan.after) reply = plan.after(r.results);
     else reply = waits ? plan.ask || plan.done : plan.done;
     if (waits) pending = db.all("SELECT id, summary FROM agent_actions WHERE run_id = ? AND status = 'pending' ORDER BY created_at", r.runId);
   }
@@ -382,8 +383,8 @@ export async function linaTurn({ audio, type, prepared: prepId, conversationId, 
         : kinds.length === 1 && DONE[kinds[0]] ? DONE[kinds[0]][lang] : SAY[lang].done;
       if (openCmds.length) reply += COMMAND_OPEN[lang];
     }
-  } else if (instantOn() && !openCmds.length && !named && !((waiting.length || tasks.length) && /^\W*(ja|jo|yes|yeah|nein|no|nö|nope)\b/i.test(heard)) &&
-             (plan = planCommand(heard, loadWorld()))) {
+  } else if (instantOn() && !openCmds.length && !((waiting.length || tasks.length) && /^\W*(ja|jo|yes|yeah|nein|no|nö|nope)\b/i.test(heard)) &&
+             (plan = planCommand(heard, loadWorld())) && (!named || plan.kind === 'open_view' || (plan = null))) {   // a view he named goes to the model, unless it is a plain "open"
     const r = await instantTurn(plan, heard, cid);
     ({ reply, lang, pending, tools, early } = r);
     ui = r.ui || [];
