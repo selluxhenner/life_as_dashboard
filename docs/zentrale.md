@@ -184,9 +184,16 @@ trailing bracket; `folder` is the last part of `repo` in lower case, or null. Th
 
 ## Lina
 
-The tool `lage` (risk read, no argument) refreshes the loopback reads, counts once and returns a brief: `{ at, waiting,
-ventures: [{ id, name, kind, state, line, since, waiting, running, worst, asks, tasks, overdue, hours }] }`. One call
-is enough for the whole picture. The instant command answers the question "how are things" in German and English
+The tool `lage` (risk read, one optional argument `app`) refreshes the loopback reads, counts once and returns a
+brief: `{ at, waiting, ventures: [{ id, name, kind, state, line, since, waiting, running, worst, asks, tasks, overdue,
+hours }] }`. One call is enough for the whole picture.
+
+With `app` (an app's id or name; else the one app whose id or name contains the word, three letters or more) it
+returns only that app, also when it is fine: `{ id, name, ventures, state, line, at, since, cards: [{ title, rows:
+[{ label, value, percent, tone }] }], items: [{ title, level }] }`, at most 10 items, asks first. Cards lose their links,
+items their detail and links; events are never in it. A `lokal` app gives `Stays on its computer` and nothing else.
+An unknown app gives `{ error, apps: [{ id, name }] }` without the `lokal` ones. So "Gibt es neue Zimmer?" is answered
+with the numbers the app itself reports. The instant command answers the question "how are things" in German and English
 with fixed patterns, from that brief, without a model call.
 
 ## Commands
