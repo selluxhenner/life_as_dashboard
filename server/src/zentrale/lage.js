@@ -184,3 +184,34 @@ export function lageBrief(now = Date.now()) {
     return o;
   }) };
 }
+
+/** The app a word names: its id, its name or label, else the one app whose id or name contains it (3 letters or more). */
+function findApp(apps, query) {
+  const q = norm(query);
+  if (!q) return null;
+  const exact = apps.find(a => norm(a.id) === q) || apps.find(a => norm(a.name) === q || norm(labelOf(a)) === q);
+  if (exact) return exact;
+  if (q.length < 3) return null;
+  const some = apps.filter(a => norm(a.id).includes(q) || norm(a.name).includes(q));
+  return some.length === 1 ? some[0] : null;
+}
+
+/** What Lina gets for one app (L1): its state and line, its cards as label and value, and the titles of its open
+ * points, also when the app is fine. No events, no detail, no link. A lokal app gives nothing but that it stays home. */
+export function appBrief(query, now = Date.now()) {
+  const registry = zentraleRegistry();
+  const apps = (registry.apps || []).filter(a => a && a.id);
+  const app = findApp(apps, query);
+  if (!app) return { error: 'No app of that name', apps: apps.filter(a => a.data !== 'lokal').map(a => ({ id: a.id, name: labelOf(a) })) };
+  const ventures = (registry.ventures || []).filter(v => v && Array.isArray(v.projects) && v.projects.includes(app.id)).map(v => v.name || v.id);
+  const base = { id: app.id, name: labelOf(app), ventures };
+  if (app.data === 'lokal') return { ...base, state: 'none', line: 'Stays on its computer', at: null, since: null, cards: [], items: [] };
+  const d = safe('derived', () => derived(now), { lagen: [], items: [], running: {} });
+  const by = lagenByApp([app], now, d);
+  const v = appView(app, by.get(app.id) || [], now);
+  const seen = new Set();
+  const items = safe('items', () => itemsOf([app], by, now, d), []).sort(byLevelThenNewest).filter(i => !seen.has(i.id) && seen.add(i.id));
+  return { ...base, state: v.state, line: v.line, at: v.at, since: v.since,
+    cards: v.cards.map(c => ({ title: c.title, rows: (c.rows || []).map(r => ({ label: r.label, value: r.value ?? null, percent: r.percent ?? null, tone: r.tone ?? null })) })),
+    items: items.slice(0, 10).map(i => ({ title: i.title, level: i.level })) };
+}
