@@ -1,7 +1,7 @@
-# Zentrale 1.1.0
+# Zentrale 1.2.0
 
 How Agentic OS collects the state ("Lage") of all apps into one picture and one sentence per venture. Provided by this
-server as `app-link` 1.1.0 (what apps and nodes send, and the commands they pick up) and `zentrale` 1.1.0 (what the apps
+server as `app-link` 1.1.0 (what apps and nodes send, and the commands they pick up) and `zentrale` 1.2.0 (what the apps
 read and trigger). Both contain 1.0.0 unchanged. Apps need no change
 when a new app is declared in the hub registry (`registry.json`).
 
@@ -471,7 +471,50 @@ and the layout come only from the registry and the state; no code knows an app b
   that venture, with a computer in the sentence as `on the PC` or `auf dem PC`.
 - **Windows are opened, never placed.** A layout is a sequence of `open` commands: no monitor, no position and no size.
 
-These two routes are zentrale 1.2.0; hub.yaml names 1.2.0 once SCH has merged.
+These two routes are zentrale 1.2.0.
+
+## A working day
+
+The six sentences of a working day, as Kevin says them in general form, and the way each one takes. Every path is one
+that exists above; nothing here is new.
+
+| Sentence | Way |
+|---|---|
+| "How is the situation?" | The instant command of the Lage answers without the model; the apps read `GET /api/zentrale/lage?seen=1`. |
+| "Open Nest for work." | The instant command `open <venture> for work` or `POST /api/zentrale/layout` opens the first work layout on the speaker's computer. |
+| "Render the video again, ready for the rehearsal." | The tool `act` or `POST /api/zentrale/act`. An `internal` action runs; the message `done` comes into the feed. |
+| "Stop the video." | An `outward` action waits in Needs you for the spoken yes (at most 120 seconds old) or `POST /api/zentrale/waiting/:id/decide`. |
+| "Are there new rooms?" | A question to an app is answered from its Lage and the venture page; the view opens with `POST /api/zentrale/open`. |
+| A new app, without code | Only through the registry; see the top of this page. |
+
+### A computer that is off
+
+A command for a computer that is off goes to `sent` with `online` `false`. It runs when the computer is back within
+10 minutes, otherwise it becomes `expired`. Needs you and the audit log show both.
+
+### Revoking a link
+
+`DELETE /api/links/:id` revokes a link (in the app under Ventures › Sources). Every later request with its token gets
+`401`. A poll that is already waiting ends after 25 seconds at the latest (`wait=25`), so the line is cut within a
+minute. Known gap: until then that poll can still be handed one command.
+
+### Usage
+
+`GET /api/zentrale/usage?days=7` counts `lage`, `act` and `open` calls. It is a report, not a limit; nothing stops
+because of the numbers.
+
+### What stays from before
+
+`HUB_PROJECTS` is gone. The old fetch of the Workbench (`server/src/routes/workbench.js`,
+`GET /api/workbench/sessions`, configured by `WORKBENCH_URL` and `WORKBENCH_TOKEN`) stays as long as something reads
+it. Today these files read it:
+
+- `server/src/agent/tools.js`
+- `server/src/lina/snapshot.js`
+- `server/src/lina/watch.js`
+- `src/views/goals.js`
+
+A later plan moves them to the Workbench link (`workbenchControl`) and then removes the old fetch.
 
 ## Tables (migrations 0019, 0020 and 0021)
 

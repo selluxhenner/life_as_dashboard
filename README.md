@@ -13,6 +13,8 @@ A personal operating system: day plan, calendar (Google + Fuxam lessons), inbox 
 
 These all run from the repo root.
 
+For how a working day runs through the Zentrale, see `docs/zentrale.md#a-working-day`.
+
 **Develop the UI** (opens on http://localhost:5500):
 ```bash
 npm run dev

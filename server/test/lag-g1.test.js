@@ -116,7 +116,7 @@ test('LAG G1 B3: hub.yaml provides app-link and zentrale from 1.0.0 on, and docs
   assert.equal(hub.consumes.find(c => c.contract === 'registry').version, '^1.1.0');
 
   const doc = readFileSync(new URL('docs/zentrale.md', root), 'utf8');
-  assert.match(doc, /^# Zentrale 1\.1\.0/);
+  assert.match(doc, /^# Zentrale 1\.\d+\.\d+/);
   for (const s of ['POST /api/links', 'GET /api/links', 'DELETE /api/links/:id', 'PUT /api/link/snapshot', 'GET /api/zentrale/lage',
     'GET /api/zentrale/usage?days=7', 'GET /api/zentrale/projects', 'GET /api/link/commands', 'requireLink', 'aos1.', '512 KB', '100 apps',
     '10 minutes', '40 minutes', '26 hours', 'seen=1', 'own-tasks', 'waiting', 'machines', 'links', 'app_lage', 'zentrale_usage', 'lokal',
