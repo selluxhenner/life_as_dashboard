@@ -2,7 +2,7 @@
 // Run: node --experimental-sqlite --test server/test/tag-c1.test.js
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
@@ -44,28 +44,26 @@ test('TAG C1 B1: hub.yaml offers zentrale 1.2.0 and docs/zentrale.md describes a
   assert.ok(read('README.md').includes('docs/zentrale.md#a-working-day'));
 });
 
-test('TAG C1 B2: HUB_PROJECTS is gone and the docs name every reader of the old Workbench fetch', () => {
+test('TAG C1 B2: HUB_PROJECTS and the old Workbench fetch are gone, and the docs say what replaced them (L3)', () => {
   const files = [
     ...walk(join(rootDir, 'server/src')), ...walk(join(rootDir, 'src')), ...walk(join(rootDir, 'server/deploy')),
     ...walk(rootDir).filter(p => p.endsWith('.example')),
   ];
   for (const f of files) assert.equal(readFileSync(f, 'utf8').includes('HUB_PROJECTS'), false, rel(f));
 
-  const old = 'server/src/routes/workbench.js';
-  assert.ok(statSync(join(rootDir, old)).isFile());
-  const readers = [...walk(join(rootDir, 'server/src')), ...walk(join(rootDir, 'src'))].map(rel)
-    .filter(p => p !== old)
-    .filter(p => /workbenchSessions\(|workbenchPlans\(|\/api\/workbench\/sessions/.test(read(p)))
-    .sort();
-  assert.ok(readers.length > 0, 'no readers left: the old fetch can be removed (needs files outside owns)');
+  assert.equal(existsSync(join(rootDir, 'server/src/routes/workbench.js')), false, 'the old fetch is back');
+  const code = [...walk(join(rootDir, 'server/src')), ...walk(join(rootDir, 'src'))];
+  const readers = code.filter(p => /workbenchSessions\(|workbenchPlans\(|\/api\/workbench\/(sessions|plans)/.test(readFileSync(p, 'utf8'))).map(rel);
+  assert.deepEqual(readers, [], 'a reader of the old fetch');
+  for (const f of walk(join(rootDir, 'server/src'))) {
+    const t = readFileSync(f, 'utf8');
+    assert.equal(/WORKBENCH_(URL|TOKEN)|config\.workbench\b/.test(t), false, rel(f));
+  }
 
   const doc = read('docs/zentrale.md');
   const from = doc.indexOf('### What stays from before');
   assert.ok(from >= 0);
   const next = doc.indexOf('\n## ', from);
   const section = doc.slice(from, next < 0 ? undefined : next);
-  for (const p of readers) assert.ok(section.includes(p), p);
-  for (const s of ['WORKBENCH_URL', 'WORKBENCH_TOKEN']) assert.ok(section.includes(s), s);
-  const named = section.match(/\b(?:server\/src|src)\/[A-Za-z0-9_./-]+\.js/g) || [];
-  for (const p of named) assert.ok(p === old || readers.includes(p), 'not a reader: ' + p);
+  for (const s of ['WORKBENCH_URL', 'WORKBENCH_TOKEN', 'workbenchControl', 'is gone']) assert.ok(section.includes(s), s);
 });

@@ -507,16 +507,13 @@ because of the numbers.
 
 ### What stays from before
 
-`HUB_PROJECTS` is gone. The old fetch of the Workbench (`server/src/routes/workbench.js`,
-`GET /api/workbench/sessions`, configured by `WORKBENCH_URL` and `WORKBENCH_TOKEN`) stays as long as something reads
-it. Today these files read it:
-
-- `server/src/agent/tools.js`
-- `server/src/lina/snapshot.js`
-- `server/src/lina/watch.js`
-- `src/views/goals.js`
-
-A later plan moves them to the Workbench link (`workbenchControl`) and then removes the old fetch.
+`HUB_PROJECTS` is gone, and so is the old fetch of the Workbench over the tailnet (the file
+`server/src/routes/workbench.js`, the routes `GET /api/workbench/sessions` and `GET /api/workbench/plans`, configured by
+`WORKBENCH_URL` and `WORKBENCH_TOKEN`). Every reader now uses the Workbench link (`workbenchControl`,
+docs/workbench-link.md): Lina's tool `workbench_status`, her snapshot (`linaSnapshot`), the watch that turns session
+changes into feed entries (`watchWorkbench`) and the Workbench panel of the Plan page. The server no longer reads
+`WORKBENCH_URL` or `WORKBENCH_TOKEN`; they can be removed from the server's `.env`. The browser link to the Workbench
+(`WORKBENCH_URL` in the app's views) is a link for the device, not a fetch of the server, and stays.
 
 ## Tables (migrations 0019, 0020 and 0021)
 
