@@ -6,12 +6,13 @@ services:
     container_name: agentic-os
     restart: unless-stopped
     env_file: .env
+    # Host network: inside its own network the container's 127.0.0.1 is itself, so the Zentrale could not reach
+    # apps on the server's loopback (Housing Finder on 127.0.0.1:4370, ZEN/APP Q1). It listens on loopback only.
+    network_mode: host
     environment:
-      HOST: 0.0.0.0
-      PORT: 8787
+      HOST: 127.0.0.1
+      PORT: 3160
       DATA_DIR: /data
-    ports:
-      - "127.0.0.1:3160:8787"
     volumes:
       - ./data:/data
     mem_limit: 384m
