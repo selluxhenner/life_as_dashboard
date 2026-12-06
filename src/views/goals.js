@@ -1,6 +1,6 @@
 // Plan: projects, the Kanban board, the capture inbox, what's open in Workbench, and the goals — one page.
 // Cards are the same tasks as everywhere else (synced with status + project); captures are forwarded onto the
-// board from the inbox; Workbench sessions come from the server (GET /api/workbench/sessions).
+// board from the inbox; Workbench sessions come from the Workbench link (GET /api/workbench/control).
 import { h } from '../core/dom.js';
 import { state, save } from '../core/store.js';
 import { uid, pct, fmt } from '../core/dates.js';
@@ -10,7 +10,7 @@ import { dropdown, friendlyDate } from '../components/overlay.js';
 import { icon } from '../core/icons.js';
 import { tick, toast } from '../core/fx.js';
 import { render } from '../core/router.js';
-import { remote } from '../core/remote.js';
+import { workbenchData } from './workbench.js';
 import { TIERS, addTask, deleteTask, liveTasks, updateTask } from '../core/model.js';
 import { goalTicks, goalProgress, toggleGoalStep, setGoalDone } from '../core/goals.js';
 import {
@@ -28,7 +28,12 @@ let project = '';
 let dragId = null;
 const inboxPick = new Map();   // capture id -> project chosen in the inbox
 
-const workbench = () => remote('workbench', '/api/workbench/sessions', 60000);
+/* The sessions of every linked computer, from the same picture the Workbench page shows. */
+const workbench = () => {
+  const wb = workbenchData();
+  const w = wb.data;
+  return { ...wb, data: w ? { configured: !!w.linked, reachable: (w.machines || []).some(m => m.online), sessions: w.sessions || [] } : null };
+};
 const projectOptions = (withNone = true) => [
   ...(withNone ? [{ value: '', label: 'No project', color: 'var(--ink-3)' }] : []),
   ...projects().map(p => ({ value: p.id, label: p.name, color: KIND_COLOR[p.kind] }))
@@ -141,7 +146,7 @@ function workbenchPanel(wb) {
   const head = { title: 'In Workbench', cls: 'plan-wb', readout: sessions.length ? h('span', h('b', String(sessions.length)), ' open') : '',
     actions: [h('a.btn.sm.ghost', { href: WORKBENCH_URL, target: '_blank', rel: 'noopener', title: 'Needs Tailscale on this device' }, 'Open', icon('ext'))] };
   if (!wb.connected) return panel(head, empty('Not connected', 'Pair this device in Settings to see your Workbench sessions.'));
-  if (d && !d.configured) return panel(head, empty('Workbench not linked', 'Set WORKBENCH_URL and WORKBENCH_TOKEN (a wbk_ agent token) on the server.'));
+  if (d && !d.configured) return panel(head, empty('Workbench not linked', 'Pair a computer on the Workbench page to see its sessions here.'));
   const row = s => {
     const pid = projectForSession(s);
     const p = pid ? projectOf(pid) : null;
@@ -155,7 +160,7 @@ function workbenchPanel(wb) {
       s.status ? chip(s.status, s.status === 'running' || s.status === 'active' ? 'ok' : null) : null);
   };
   return panel(head,
-    d && !d.reachable ? h('div.hint', 'Workbench is not answering' + (d.error ? ` (${d.error})` : '') + '. Last known sessions:') : null,
+    d && !d.reachable ? h('div.hint', 'No computer is connected right now. Last known sessions:') : null,
     sessions.length ? h('div.plan-wb-list', sessions.map(row)) : empty('Nothing open', 'Sessions you start in Workbench show up here with their branch.'));
 }
 

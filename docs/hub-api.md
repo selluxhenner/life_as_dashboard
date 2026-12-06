@@ -182,6 +182,5 @@ Hermes's answers, ops alerts) lands there by itself; Workbench sessions are watc
 Hermes, Workbench, agent tasks, approvals, the Obsidian vault, today's todos, the next calendar entry and the server
 stand. `POST /api/lina/feed/told { ids }` marks entries as told.
 
-Workbench plans: the server reads `GET /api/workbench-agent/plans` (`{ data: { plans: [{ id, title, state, done,
-total, running, waiting, next }], attention: [{ title, detail }] } }`) when Workbench offers it; until then Lina sees
-sessions only.
+Workbench sessions and plans in the snapshot come from the Workbench link (`workbenchControl`, docs/workbench-link.md):
+the computers send their picture; the server never calls a Workbench.

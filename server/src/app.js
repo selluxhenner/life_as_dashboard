@@ -20,7 +20,6 @@ import { tasks } from './routes/tasks.js';
 import { hubState } from './routes/hub.js';
 import { githubStats } from './hub/github.js';
 import { pullRegistry } from './hub/registry.js';
-import { workbench } from './routes/workbench.js';
 import { workbenchLink, workbenchControl } from './routes/workbench-link.js';
 import { link, links } from './routes/link.js';
 import { zentrale } from './routes/zentrale.js';
@@ -111,7 +110,6 @@ api.route('/', ops);
 api.get('/hub/github', async c => c.json(await githubStats({ fresh: c.req.query('fresh') === '1' })));
 /* "Check now" on the Hub tab: pull the registry and check every service without waiting for the 15-minute job. */
 api.post('/hub/refresh', async c => c.json(await pullRegistry()));
-api.route('/', workbench);
 api.route('/', workbenchControl);
 api.route('/', links);
 api.route('/', zentrale);
