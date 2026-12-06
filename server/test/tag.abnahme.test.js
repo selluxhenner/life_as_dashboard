@@ -124,12 +124,14 @@ test('TAG Abnahme: Lage, Fenster, Aktion, Freigabe, ausgeschalteter Rechner und 
   assert.deepEqual((await twoNode.poll()).body.commands, []);
 
   // ---- the revoke ----
+  // the wait of a long-poll is an unref'd timer on the server: hold the loop open so a bare process (CI) still reaches its end
+  const keepAlive = setInterval(() => {}, 100);
   const waiting = oneNode.poll(1);
   await new Promise(r => setTimeout(r, 50));
   const t0 = Date.now();
   const del = await request('DELETE', `/api/links/${one.id}`, MASTER);
   assert.equal(del.status, 200, del.text);
-  const ended = await waiting;
+  const ended = await waiting.finally(() => clearInterval(keepAlive));
   assert.equal(ended.status, 200);
   assert.deepEqual(ended.body.commands, []);
   assert.ok(Date.now() - t0 < 60000);
