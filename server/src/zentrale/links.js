@@ -11,6 +11,7 @@ import { notify } from '../notify/index.js';
 import { addFeed } from '../lina/feed.js';
 import { zentraleRegistry, appOf, labelOf } from './registry.js';
 import { cleanLage, cleanText } from './clean.js';
+import { endPolls } from './commands.js';
 
 const ONLINE_MS = 3 * 60000;
 const EVENT_MAX_AGE_MS = 6 * 3600000;
@@ -45,7 +46,7 @@ export function pairLink({ name, kind, id } = {}) {
   return { id: made.id, name: label, kind, source: id, code: 'aos1.' + Buffer.from(JSON.stringify({ u: config.publicUrl, t: made.token })).toString('base64url') };
 }
 
-/** Revokes exactly this one link and forgets the pictures it sent. */
+/** Revokes exactly this one link, forgets the pictures it sent and ends its waiting polls at once (no command). */
 export function unpairLink(id) {
   db.tx(() => {
     if (!db.get('SELECT 1 FROM links WHERE id = ?', id)) throw new HttpError(404, 'No such link');
@@ -53,6 +54,7 @@ export function unpairLink(id) {
     db.run('DELETE FROM links WHERE id = ?', id);
     db.run('DELETE FROM app_lage WHERE link_id = ?', id);
   });
+  endPolls(id);
 }
 
 /** The live links, oldest first. No token, no hash, no code. */

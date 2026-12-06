@@ -26,6 +26,14 @@ const waiting = new Map();                   // 'node:<device>' or 'app:<app>' â
 const keyOf = c => (c.target === 'node' ? 'node:' + c.device : c.target === 'app' ? 'app:' + c.app : null);
 function wake(key) { if (key) for (const fn of [...(waiting.get(key) || [])]) fn(); }
 
+/** Ends at once every waiting poll of this one link (it was revoked): each answers no commands. Others keep waiting. */
+export function endPolls(linkId) {
+  for (const set of [...waiting.values()]) for (const fn of [...set]) if (fn.linkId === linkId) fn.end();
+}
+
+/** The link still exists and its token is not revoked. A poll that began before a revoke must not take anything. */
+const live = link => !!db.get("SELECT 1 FROM links l JOIN devices d ON d.id = l.id WHERE l.id = ? AND d.revoked = 0", link.id);
+
 /* ---------- reading ---------- */
 
 const shown = r => r && {
@@ -89,6 +97,7 @@ export function createCommand({ app, kind, name, args = {}, rev, by, risk, targe
 export function takeCommands(link, now = Date.now()) {
   sweep(now);
   return db.tx(() => {
+    if (!live(link)) return [];
     const rows = link.kind === 'node'
       ? db.all("SELECT * FROM commands WHERE status = 'ready' AND target = 'node' AND device = ? ORDER BY created_at, rowid LIMIT 10", link.source_id)
       : db.all("SELECT * FROM commands WHERE status = 'ready' AND target = 'app' AND app = ? ORDER BY created_at, rowid LIMIT 10", link.source_id);
@@ -111,6 +120,8 @@ export async function nextCommands(link, waitMs = 0, signal = null) {
     waiting.set(key, set);
     const finish = w => { clearTimeout(timer); set.delete(onWake); if (!set.size) waiting.delete(key); signal?.removeEventListener('abort', gone); done(w); };
     const onWake = () => finish('wake'), gone = () => finish('gone');
+    onWake.linkId = link.id;
+    onWake.end = () => finish('revoked');
     const timer = setTimeout(() => finish('time'), waitMs);
     timer.unref?.();
     set.add(onWake);
