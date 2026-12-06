@@ -495,8 +495,10 @@ A command for a computer that is off goes to `sent` with `online` `false`. It ru
 ### Revoking a link
 
 `DELETE /api/links/:id` revokes a link (in the app under Ventures › Sources). Every later request with its token gets
-`401`. A poll that is already waiting ends after 25 seconds at the latest (`wait=25`), so the line is cut within a
-minute. Known gap: until then that poll can still be handed one command.
+`401`. A poll that is already waiting (up to 25 seconds, `wait=25`) ends at once with no commands, and a poll that
+began before the revoke is never handed a command afterwards: the server checks that the link still exists before it
+hands anything out. A command that becomes ready for that computer stays `ready` for another live link of it, or
+expires.
 
 ### Usage
 
