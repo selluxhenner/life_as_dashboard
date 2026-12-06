@@ -137,7 +137,7 @@ test('VEN G1 B2: the VEN registry has three apps in gamma and the docs describe 
   for (const m of src.matchAll(/https?:\/\/([^/"'\s:]+)/g)) assert.match(m[1], /(\.invalid|^127\.0\.0\.1)$/, m[0]);
 
   const doc = readFileSync(new URL('docs/zentrale.md', root), 'utf8');
-  assert.ok(doc.startsWith('# Zentrale 1.1.0'));
+  assert.ok(doc.startsWith('# Zentrale 1.2.0'));
   const a = doc.indexOf("## Speaker's computer"), b = doc.indexOf('## Venture page and work layouts');
   assert.ok(a !== -1 && b > a);
   const body = doc.slice(b).split('\n## ')[0];

@@ -79,12 +79,12 @@ test('BEF G1 B1: migration 0020 creates the tables commands and audit with user_
   assert.deepEqual(cols('links').map(x => x.name), ['id', 'user_id', 'name', 'kind', 'source_id', 'seen_at', 'snapshot_at', 'created_at']);
 });
 
-test('BEF G1 B2: hub.yaml provides app-link 1.1.0 and zentrale 1.1.0, and docs/zentrale.md names every new route, state and limit', () => {
+test('BEF G1 B2: hub.yaml provides app-link 1.1.0 and zentrale 1.2.0, and docs/zentrale.md names every new route, state and limit', () => {
   const hub = parse(readFileSync(new URL('hub.yaml', root), 'utf8'));
   assert.equal(hub.provides.length, 7);
-  for (const name of ['app-link', 'zentrale']) {
+  for (const [name, version] of [['app-link', '1.1.0'], ['zentrale', '1.2.0']]) {
     const p = hub.provides.find(x => x.name === name);
-    assert.equal(String(p.version), '1.1.0');
+    assert.equal(String(p.version), version);
     assert.equal(p.spec, 'docs/zentrale.md');
   }
   const others = hub.provides.filter(p => !['app-link', 'zentrale'].includes(p.name));
@@ -93,7 +93,7 @@ test('BEF G1 B2: hub.yaml provides app-link 1.1.0 and zentrale 1.1.0, and docs/z
   assert.equal(hub.consumes.find(c => c.contract === 'registry').version, '^1.1.0');
 
   const doc = readFileSync(new URL('docs/zentrale.md', root), 'utf8');
-  assert.match(doc, /^# Zentrale 1\.1\.0/);
+  assert.match(doc, /^# Zentrale 1\.2\.0/);
   const words = ['GET /api/link/commands?wait=25', 'POST /api/link/commands/:id', 'POST /api/zentrale/act', 'POST /api/zentrale/open',
     'GET /api/zentrale/waiting', 'POST /api/zentrale/waiting/:id/decide', 'GET /api/zentrale/audit',
     ...['waiting', 'ready', 'sent', 'done', 'failed', 'rejected', 'expired', 'unknown', 'read', 'internal', 'outward', 'critical'].map(w => '`' + w + '`'),
