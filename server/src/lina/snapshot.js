@@ -7,7 +7,6 @@ import { listTasks } from '../routes/tasks.js';
 import { pendingApprovals } from '../routes/approvals.js';
 import { latestOps } from '../routes/ops.js';
 import { recentAsks } from '../routes/hermes.js';
-import { workbenchSessions, workbenchPlans } from '../routes/workbench.js';
 import { workbenchControl, yesOption } from '../workbench/link.js';
 import { vaultConnected, listNotes } from '../connectors/obsidian.js';
 import { localDate } from '../lib/time.js';
@@ -61,9 +60,8 @@ function server() {
 }
 
 /* The linked computers on Lina's deck: how busy their lanes are, the open plans and what needs Kevin. Null without a
-   linked Workbench; then the deck shows what the older feed knows (sessions and plan titles). */
-function link(now) {
-  const w = workbenchControl(now);
+   linked Workbench. */
+function link(w) {
   if (!w.linked) return null;
   return {
     machines: w.machines.map(m => ({ id: m.id, name: m.name, online: m.online, total: m.lanes ? m.lanes.total : 0, working: m.lanes ? m.lanes.working : 0, now: m.lanes ? m.lanes.now : null, day: m.lanes ? m.lanes.day : null })),
@@ -75,18 +73,27 @@ function link(now) {
   };
 }
 
+/* Workbench on the deck, from the pictures the linked computers send (workbench/link.js): the same fields the apps
+   read since the first deck, so an older app still shows them. */
+function workbench(now) {
+  const w = workbenchControl(now);
+  return {
+    configured: w.linked, reachable: w.machines.some(m => m.online), error: null,
+    active: w.sessions.filter(s => ACTIVE.includes(s.status)).length,
+    sessions: w.sessions.slice(0, 6).map(s => ({ id: s.id, title: s.title, project: s.project, agent: s.agent, branch: s.branch, status: s.status,
+      lastActivityAt: s.lastActivityAt, machine: s.machineName })),
+    plans: w.linked ? w.plans.filter(p => p.state === 'active' || p.state === 'draft').slice(0, 20)
+      .map(p => ({ id: p.id, title: p.title, state: p.state, done: p.done, total: p.total })) : null,
+    attention: [], link: link(w)
+  };
+}
+
 export async function linaSnapshot(now = Date.now()) {
-  const [wb, plans] = await Promise.all([workbenchSessions(now), workbenchPlans(now)]);
   const tasks = listTasks({ limit: 12 });
   return {
     at: now,
     hermes: hermes(now),
-    workbench: {
-      configured: wb.configured, reachable: wb.reachable, error: wb.error || null,
-      active: wb.sessions.filter(s => ACTIVE.includes(s.status)).length,
-      sessions: wb.sessions.slice().sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0)).slice(0, 6),
-      plans: plans.available ? plans.plans : null, attention: plans.available ? plans.attention : [], link: link(now)
-    },
+    workbench: workbench(now),
     tasks: { open: tasks.filter(t => ['awaiting_approval', 'queued', 'running'].includes(t.status)).length,
       list: tasks.slice(0, 5).map(t => ({ id: t.id, title: t.title, target: t.target, status: t.status, at: t.finishedAt || t.updatedAt })) },
     approvals: pendingApprovals().length,
